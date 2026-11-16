@@ -1,0 +1,105 @@
+#!/bin/bash
+# Record byte rate, syscall rate, and normalized quota during a syscall flood.
+set -euo pipefail
+export LC_ALL=C
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$script_dir/../.." && pwd)
+csv=$(realpath -m -- "${1:-$script_dir/throttling_profile.csv}")
+name=throttling-profile
+ncores=$(nproc)
+profile_calls=${EPROV_PROFILE_CALLS:-20000016}
+[[ "$profile_calls" =~ ^[1-9][0-9]*$ ]] || { echo "EPROV_PROFILE_CALLS must be positive" >&2; exit 1; }
+profile_loops=$(( (profile_calls + 23) / 24 ))
+mkdir -p -- "$(dirname -- "$csv")"
+result_dir=$(mktemp -d /tmp/eprov-throttling-profile.XXXXXX)
+intermediate=$(mktemp /tmp/eprov-throttling-profile.XXXXXX.csv)
+
+# On failure the daemon log is the only evidence of what went wrong, so keep it
+# instead of deleting it out from under the error message that names it.
+cleanup() {
+    local rc=${1:-0}
+    rm -f -- "$intermediate"
+    if (( rc == 0 )); then
+        rm -rf -- "$result_dir"
+    elif [[ -d "$result_dir" ]]; then
+        local keep="${csv%.csv}-failure"
+        rm -rf -- "$keep"
+        if mv -- "$result_dir" "$keep" 2>/dev/null; then
+            echo "run failed (exit $rc); diagnostics preserved in $keep" >&2
+        else
+            echo "run failed (exit $rc); diagnostics left in $result_dir" >&2
+        fi
+    fi
+}
+trap 'cleanup $?' EXIT INT TERM
+
+cd "$repo"
+# Transient units stay loaded while failed, so a previous failed run blocks this
+# one with "unit was already loaded". Clear it; absence is not an error.
+sudo -n systemctl reset-failed "$name.service" "$name-logger.service" \
+    2>/dev/null || true
+
+EPROV_RESULT_DIR="$result_dir" \
+EPROV_POST_WORKLOAD_S="${EPROV_POST_WORKLOAD_S:-35}" \
+EPROV_THROTTLE_WINDOW_US="${EPROV_THROTTLE_WINDOW_US:-4000}" \
+EPROV_RING_CALIBRATION="${EPROV_RING_CALIBRATION:-/etc/eprov-ring-v4.calibration}" \
+    timeout --foreground --kill-after=120 2400 \
+    ./performance/get_throttling_data \
+    "$name" "${EPROV_RING_MIB:-256}" ./eval/run_mprotect 12 "$profile_loops" ok
+
+python3 "$repo/performance/get_ring_pressure_bytes.py" \
+    --daemon-log "$result_dir/$name.daemon" \
+    --ncores "$ncores" \
+    --bin-ms 40 \
+    --out-csv "$intermediate"
+
+daemon_t0=$(awk 'NR == 1 { print $1; exit }' "$result_dir/$name.daemon")
+workload_t0=$(sed -n 's/^workload_start_epoch=//p' \
+    "$result_dir/$name.benchmark" | head -1)
+if [[ ! "$daemon_t0" =~ ^[0-9]+\.[0-9]+$ ||
+      ! "$workload_t0" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    echo "could not determine daemon/workload start times" >&2
+    exit 1
+fi
+start_offset=$(awk -v daemon="$daemon_t0" -v workload="$workload_t0" \
+    'BEGIN { printf "%.9f", workload - daemon }')
+
+# Convert the byte-production rate to calls/s using this run's aggregate
+# serialized-bytes-per-syscall ratio. Both counters come from the logger
+# statistics, so this adapts to the configured audit record shape instead of
+# hard-coding a record size.
+read -r syscall_count sent_bytes < <(
+    awk '
+        $2 == "two_level:syscalls" { calls = $3 }
+        $2 == "two_level:sent" { sent = $3 }
+        END { print calls, sent }
+    ' "$result_dir/$name.daemon"
+)
+if [[ ! "$syscall_count" =~ ^[1-9][0-9]*$ ||
+      ! "$sent_bytes" =~ ^[1-9][0-9]*$ ]]; then
+    echo "could not read positive syscall and byte totals from daemon log" >&2
+    exit 1
+fi
+
+output_tmp=$(mktemp "${csv}.tmp.XXXXXX")
+trap 'rc=$?; rm -f -- "$output_tmp"; cleanup $rc' EXIT INT TERM
+awk -F, -v calls="$syscall_count" -v bytes="$sent_bytes" \
+        -v ncores="$ncores" -v start="$start_offset" '
+    BEGIN { OFS="," }
+    NR == 1 {
+        print "elapsed_s", "bytes_per_wall_second", "syscall_rate", \
+              "attacker_quota_ratio"
+        next
+    }
+    {
+        elapsed = $1 - start
+        if (elapsed < 0 || elapsed > 100) next
+        printf "%.3f,%s,%.1f,%.6f\n", elapsed, $3, \
+               $3 * calls / bytes, $6 / ncores
+    }
+' "$intermediate" > "$output_tmp"
+mv -f -- "$output_tmp" "$csv"
+
+rows=$(($(wc -l < "$csv") - 1))
+echo "created $csv ($rows rows)"

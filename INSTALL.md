@@ -25,3 +25,9 @@ about 10 seconds before the message is printed.
 If you don't see the "Logprinter: ..." message, chances are that BCC is not
 installed. In this case, run the bcc_install.sh. When this script succeeds,
 you should be all set: you can run **ecapd **now.
+
+The eLevee experiments (see the README) need more than BCC. `./install.sh`
+installs the packages they use, builds BCC from source, serves the httperf
+content with nginx on port 81, builds the programs and checks the host.
+`./install.sh --calibrate` also measures the throttle profile, and
+`./install.sh -h` lists the other options.

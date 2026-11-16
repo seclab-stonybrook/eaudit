@@ -30,3 +30,29 @@
 *.exe
 *.out
 *.app
+
+# Python bytecode (eauditd.py, byte_calibration.py, calibrate_ring, tests)
+__pycache__/
+**/__pycache__/
+*.pyc
+
+# Build outputs of the eLevee workloads and tests
+eval/*/bin/
+tests/throttle_controller_test
+tests/throttle_selftest
+
+# Suite output directories
+results/
+eval/results.raw/
+eval/defense/results/
+
+# Fetched / generated evaluation assets
+eval/kernel/
+eval/browser/tmp/
+
+# Build outputs of the top-level Makefile and the postmark workload
+*.po
+/cxx_flags
+/eaudit
+/eauditc
+eval/postmark/postmark

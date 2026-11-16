@@ -1,0 +1,32 @@
+#!/bin/bash
+
+if (( $# != 2 && $# != 3 )); then
+    echo "Usage: $0 <number_of_parallel_tasks> <loop_count> [<directory>]"
+    exit
+fi
+
+n=$1
+m=$2
+dir=${3:-/usr/lib}
+if [[ ! "$n" =~ ^[1-9][0-9]*$ || ! "$m" =~ ^[1-9][0-9]*$ ]]; then
+  echo "task and loop counts must be positive integers" >&2
+  exit 1
+fi
+
+loop_dirs=()
+for ((i=0; i<m; i++)); do
+  loop_dirs+=("$dir")
+done
+
+time (
+    pids=()
+    for (( i=0; i < n; i++ )); do
+        (set -o pipefail; tar cvf - --ignore-failed-read "${loop_dirs[@]}" |& wc --bytes > /dev/null) &
+        pids+=("$!")
+    done
+    status=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    exit "$status"
+)

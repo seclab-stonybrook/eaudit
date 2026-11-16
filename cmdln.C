@@ -191,7 +191,13 @@ parseCmdLine(int argc, const char* argv[]) {
             break;
 
          case 'V':
+#ifdef TAMPER_DETECT
             verifyLog = true;
+#else
+            // Without TAMPER_DETECT no MAC is computed, so every signed record
+            // would be reported as tampered.
+            prtUsage(argc, argv, "-V needs the tamper build (make eauditd-tamper)");
+#endif
             break;
 
          case 'w':

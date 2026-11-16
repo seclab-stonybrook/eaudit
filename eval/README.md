@@ -131,3 +131,35 @@ The scripts resolve paths relative to their own locations. `ecapd` and
 The generated CSV includes the selected defense mode, log destination, trial
 number, and average tamper-window value. See each script's parameter
 information for the correct values to pass for a specific experiment.
+
+## eLevee: throttling and invalid-syscall defenses
+
+eLevee adds two defenses on top of eAudit — filtering of invalid system
+calls and adaptive cgroup throttling of valid-call floods, which leaves benign
+load alone — with their own suites under `eval/`:
+
+| Directory | What it measures |
+|---|---|
+| `eval/defense/` | the two defenses and benign load: `run_valid_syscalls`, `run_invalid_syscalls`, `run_benign_workloads`, `run_throttling_profile`. See its README. |
+| `eval/data_loss/` | baseline loss of unprotected eAudit, the curve the defenses are compared against |
+| `eval/reduction/` | how much of the stream SRW/SROW reduction removes |
+| `eval/overhead/` | agent CPU cost |
+
+Throttling needs a host-measured profile at `/etc/eprov-ring-v4.calibration`.
+`./install.sh --calibrate` produces and installs one (about 30 minutes);
+`eval/calibrate_ring` is the calibrator it drives, and
+`eval/eprov-ring-v4.fallback.calibration` is the predefined profile used only
+when measurement fails. `eval/THROTTLING.md` describes the controller and
+`eval/HOW_TO_TEST_THROTTLING.md` is the short version.
+
+The flood workloads live in `eval/chmod/`, `eval/clone3/`, `eval/execve/`,
+`eval/kill/`, `eval/mprotect/` and `eval/rename/`, driven by `eval/run_<name>`
+(`eval/run_kill_inv` for `kill`) and, for the throttling cases,
+`eval/run_throttle_case`. `eval/browser/` and `eval/run_browser` hold a browser
+workload that no suite runs by default (it needs Firefox, xdotool and a
+display); `./install.sh --full-assets` prepares its inputs.
+
+**`eval/elevee/` holds eLevee's own copies of `run_find`, `run_tar`, `run_pm`,
+`run_httperf` and `run_kernbuild`.** They are deliberately not merged with the
+versions in `eval/`, which the earlier eAudit and Winseal evaluations depend on
+— the two sets measure different workloads. See `eval/elevee/README`.

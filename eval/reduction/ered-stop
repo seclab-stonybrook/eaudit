@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+
+if ! pgrep -f '^python3 eauditd.py' >/dev/null 2>&1; then
+    echo "no eauditd.py logger is running"
+    exit 0
+fi
+
+sudo pkill -INT -f '^python3 eauditd.py'
+for ((i=0; i<180; i++)); do
+    pgrep -f '^python3 eauditd.py' >/dev/null 2>&1 || exit 0
+    sleep 0.5
+done
+
+echo "logger did not stop within 90 seconds" >&2
+exit 1

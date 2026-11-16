@@ -1,0 +1,262 @@
+#!/bin/bash
+#
+# Same run shape as eval/run_throttle_case, but forces EPROV_DEBUG_WINDOWS and
+# EPROV_DEBUG_RING on, timestamps every line of the daemon's stderr as it is
+# captured, then extracts two CSVs from the result:
+#
+#   <case-name>.quota.csv  elapsed_s,quota_cpus,quota_pct_of_<N>cores,restore
+#     one row per applied cgroup-stage quota (SETQUOTA ... done line).
+#   <case-name>.ring.csv   elapsed_s,used_bytes,capacity_bytes,ring_pct,
+#                         produce_Bps,drain_Bps,fill_Bps,time_to_fill_ms
+#     one row per ring sample.
+#
+# eauditd's own log lines carry no wall-clock time (only a relative monotonic
+# sample and an elapsed-ms-within-window field), so the wall-clock epoch is
+# prepended to each line here, live, as it is written. The workload's start
+# time is recorded as workload_start_epoch=<epoch> in <case-name>.benchmark.
+
+set -euo pipefail
+
+if (( $# < 3 )); then
+    echo "Usage: $0 <case-name> <ring-mib> <command> [args ...]" >&2
+    echo "ring-mib is a power of two from 1 to 1024" >&2
+    exit 1
+fi
+
+name=$1
+ring_mb=$2
+shift 2
+
+if [[ ! "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+    echo "case-name contains unsafe characters" >&2
+    exit 1
+fi
+if [[ ! "$ring_mb" =~ ^(1|2|4|8|16|32|64|128|256|512|1024)$ ]]; then
+    echo "ring size must be a power of two from 1 to 1024 MiB" >&2
+    exit 1
+fi
+if ! sudo -n true 2>/dev/null; then
+    echo "sudo authentication is required; run 'sudo -v' first" >&2
+    exit 1
+fi
+
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(cd -- "$script_dir/.." && pwd)
+result_dir=${EPROV_RESULT_DIR:-/tmp/eprov-throttling-data}
+ready_timeout_s=${EPROV_READY_TIMEOUT_S:-360}
+calibration=${EPROV_RING_CALIBRATION:-/etc/eprov-ring-v4.calibration}
+throttle_window_us=${EPROV_THROTTLE_WINDOW_US:-4000}
+if [[ ! "$ready_timeout_s" =~ ^[1-9][0-9]*$ ]]; then
+    echo "EPROV_READY_TIMEOUT_S must be a positive integer" >&2
+    exit 1
+fi
+post_workload_s=${EPROV_POST_WORKLOAD_S:-35}
+if [[ ! "$post_workload_s" =~ ^[0-9]+$ ]]; then
+    echo "EPROV_POST_WORKLOAD_S must be a non-negative integer" >&2
+    exit 1
+fi
+if [[ ! "$throttle_window_us" =~ ^[1-9][0-9]*$ ]]; then
+    echo "EPROV_THROTTLE_WINDOW_US must be a positive integer" >&2
+    exit 1
+fi
+ncores=$(nproc)
+mkdir -p "$result_dir"
+
+summary="$result_dir/$name.daemon"
+benchmark="$result_dir/$name.benchmark"
+events="$result_dir/$name.events"
+quota_csv="$result_dir/$name.quota.csv"
+ring_csv="$result_dir/$name.ring.csv"
+for output in "$summary" "$benchmark" "$events" "$quota_csv" "$ring_csv"; do
+    if [[ -e "$output" ]]; then
+        echo "refusing to overwrite existing result: $output" >&2
+        exit 1
+    fi
+done
+
+cd "$repo"
+
+# Nothing from an earlier run may be left: a running workload or logger, a
+# cgroup the controller created, or its recovery state file.
+preflight() {
+    local dirty=0 comm
+    for comm in mprotectcode chmodcode httperf postmark find; do
+        if pgrep -x "$comm" >/dev/null 2>&1; then
+            pgrep -a -x "$comm" >&2 || true
+            dirty=1
+        fi
+    done
+    if sudo -n find /sys/fs/cgroup -name 'eprov.*' -print -quit 2>/dev/null |
+            grep -q .; then
+        echo "throttle cgroups (eprov.*) exist" >&2
+        dirty=1
+    fi
+    if sudo -n test -e /run/eprov-throttle.state; then
+        echo "throttle recovery state file /run/eprov-throttle.state exists" >&2
+        dirty=1
+    fi
+    if pgrep -f '^python3 eauditd.py' >/dev/null 2>&1; then
+        echo "an eauditd.py logger is already running" >&2
+        dirty=1
+    fi
+    return "$dirty"
+}
+
+preflight
+
+ts_filter() {
+    python3 -u -c '
+import sys, time
+for line in sys.stdin:
+    sys.stdout.write(f"{time.time():.6f} {line}")
+    sys.stdout.flush()
+'
+}
+
+# Waiting for the logger uses bash builtins only: a process the harness
+# executes while BCC is still attaching programs fails a tail call and is
+# counted against the run.
+exec {pause_fd}<> <(:)
+pause() { read -r -t "$1" -u "$pause_fd" || true; }
+file_has_line() {   # <file> <regex>
+    local line
+    [[ -e "$1" ]] || return 1
+    while IFS= read -r line; do
+        [[ $line =~ $2 ]] && return 0
+    done < "$1"
+    return 1
+}
+logger_alive() {
+    local stat
+    read -r stat 2>/dev/null < "/proc/$logger_pid/stat" || return 1
+    [[ ${stat##*) } != Z* ]]
+}
+
+logger_unit="$name-logger"
+sudo -n systemctl reset-failed "$logger_unit.service" "$name.service" \
+    2>/dev/null || true
+sudo -n systemd-run --quiet --wait --pipe --service-type=exec \
+    --unit="$logger_unit" --property=WorkingDirectory="$repo" \
+    --property=CPUWeight=100 \
+    --setenv=EPROV_DEBUG_WINDOWS=1 --setenv=EPROV_DEBUG_RING=1 \
+    ./ecapd -m two_level: -s -v2 -b 1.6 -r "$ring_mb" -w 8 \
+    -C -fo --throttle \
+    --throttle-calibration "$calibration" \
+    --throttle-window-us "$throttle_window_us" \
+    -- -C "$events" 2>&1 | ts_filter >"$summary" &
+logger_pid=$!
+
+stop_workload() {
+    sudo -n systemctl stop "$name.service" 2>/dev/null || true
+}
+
+stop_logger() {
+    sudo -n pkill -INT -f "^python3 eauditd.py.*$events$" 2>/dev/null || true
+    for ((i = 0; i < 180; i++)); do
+        logger_alive || break
+        pause 0.5
+    done
+    if logger_alive; then
+        sudo -n pkill -KILL -f "^python3 eauditd.py.*$events$" 2>/dev/null || true
+    fi
+    sudo -n systemctl stop "$logger_unit.service" 2>/dev/null || true
+    wait "$logger_pid" 2>/dev/null || true
+}
+cleanup() {
+    stop_workload
+    stop_logger
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+ready=0
+for ((i = 0; i < ready_timeout_s * 2; i++)); do
+    if file_has_line "$summary" 'Throttle controller ready$'; then
+        ready=1
+        break
+    fi
+    logger_alive || break
+    pause 0.5
+done
+if (( ! ready )); then
+    if logger_alive; then
+        echo "logger did not become ready within ${ready_timeout_s}s; see $summary" >&2
+    else
+        echo "logger exited before becoming ready; see $summary" >&2
+    fi
+    mapfile -t log_lines < "$summary"
+    first=$(( ${#log_lines[@]} > 20 ? ${#log_lines[@]} - 20 : 0 ))
+    printf '  | %s\n' "${log_lines[@]:first}" >&2
+    exit 1
+fi
+pause 1
+
+printf 'workload_start_epoch=%s\n' "$(date +%s.%N)" > "$benchmark"
+sudo -n systemd-run --quiet --wait --pipe --service-type=exec \
+    --unit="$name" --property=User="$(id -un)" \
+    --property=WorkingDirectory="$repo" \
+    --property=CPUWeight=100 \
+    /bin/bash -c 'hold=$1; shift; "$@"; status=$?; sleep "$hold"; exit $status' \
+    bash "$post_workload_s" "$@" \
+    >>"$benchmark" 2>&1
+
+stop_logger
+trap - EXIT INT TERM
+
+if ! preflight; then
+    echo "post-run preflight failed; results are invalid" >&2
+    exit 1
+fi
+
+# --- extract CSVs from the timestamped log ---
+t0=$(awk 'NR==1{print $1; exit}' "$summary")
+
+{
+    echo "elapsed_s,quota_cpus,quota_pct_of_${ncores}cores,restore"
+    awk -v t0="$t0" -v n="$ncores" '
+        /^[0-9.]+ SETQUOTA .* done$/ {
+            ts = $1
+            quota = ""; restore = ""
+            for (i=1;i<=NF;i++) {
+                m = split($i, kv, "=")
+                if (m != 2) continue
+                if (kv[1] == "quota") quota = kv[2]
+                else if (kv[1] == "restore") restore = kv[2]
+            }
+            if (quota == "") next
+            cpus = (quota == "18446744073709551615") ? n : quota / 1000000.0
+            printf "%.3f,%.4f,%.4f,%s\n", ts - t0, cpus, (cpus / n) * 100, restore
+        }
+    ' "$summary"
+} > "$quota_csv"
+
+{
+    echo "elapsed_s,used_bytes,capacity_bytes,ring_pct,produce_Bps,drain_Bps,fill_Bps,time_to_fill_ms"
+    awk -v t0="$t0" '
+        /^[0-9.]+ RING / {
+            ts = $1
+            ru=""; rc=""; pct=""; prod=""; drain=""; fill=""; tfill=""
+            for (i=1;i<=NF;i++) {
+                n = split($i, kv, "=")
+                if (n != 2) continue
+                if (kv[1]=="used") { split(kv[2],a,"/"); ru=a[1]; rc=a[2] }
+                else if (kv[1]=="produce") { prod=kv[2] }
+                else if (kv[1]=="drain") { drain=kv[2] }
+                else if (kv[1]=="fill") { fill=kv[2] }
+                else if (kv[1]=="tfill") { tfill=kv[2]; sub(/ms$/, "", tfill) }
+            }
+            pct = (rc+0 > 0) ? (ru/rc)*100 : 0
+            printf "%.3f,%s,%s,%.4f,%s,%s,%s,%s\n", ts-t0, ru, rc, pct, prod, drain, fill, tfill
+        }
+    ' "$summary"
+} > "$ring_csv"
+
+quota_rows=$(($(wc -l < "$quota_csv") - 1))
+ring_rows=$(($(wc -l < "$ring_csv") - 1))
+
+grep -nE "Throttle (process|cgroup|timing|ring peak|controller)|Throttled |Restored |Calls,|Dropped data|two_level:lost|attack=" \
+    "$summary" "$benchmark" 2>/dev/null || true
+echo "results=$result_dir name=$name ring_mib=$ring_mb cores=$ncores"
+echo "quota_csv=$quota_csv rows=$quota_rows"
+echo "ring_csv=$ring_csv rows=$ring_rows"

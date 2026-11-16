@@ -1,0 +1,141 @@
+#!/bin/bash
+# Measure adaptive-throttling data loss under valid mprotect/chmod floods.
+# Every case runs through eval/run_throttle_case (logger and workload in
+# separate transient systemd units) and must be throttled with zero loss; a
+# case that is not fails the run.
+
+set -euo pipefail
+export LC_ALL=C
+
+if (( $# < 1 )); then
+    echo "Usage: $0 <outdir> [--benchmarks mprotect,chmod] [--tasks 12,24,48,96,192,384]" && exit 1
+fi
+
+outdir=$(realpath -m -- "$1")
+shift
+benchmarks_csv="mprotect,chmod"
+tasks_csv="12,24,48,96,192,384"
+while (( $# > 0 )); do
+    case "$1" in
+        --benchmarks) (( $# >= 2 )) || { echo "--benchmarks requires a value" >&2; exit 1; }; benchmarks_csv="$2"; shift 2 ;;
+        --tasks) (( $# >= 2 )) || { echo "--tasks requires a value" >&2; exit 1; }; tasks_csv="$2"; shift 2 ;;
+        *) echo "unknown argument: $1" >&2; exit 1 ;;
+    esac
+done
+
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(cd -- "$script_dir/../.." && pwd)
+total=${EPROV_TARGET_CALLS:-80000000}
+[[ "$total" =~ ^[1-9][0-9]*$ ]] || { echo "EPROV_TARGET_CALLS must be positive" >&2; exit 1; }
+ring_mib=${EPROV_RING_MIB:-256}
+csv="$outdir/valid-adaptive.csv"
+export EPROV_RESULT_DIR="$outdir"
+export EPROV_THROTTLE_MODE=enforce
+export EPROV_THROTTLE_WINDOW_US=${EPROV_THROTTLE_WINDOW_US:-4000}
+export EPROV_RING_CALIBRATION=${EPROV_RING_CALIBRATION:-/etc/eprov-ring-v4.calibration}
+# The results come from counters and controller telemetry, so the multi-GiB
+# raw event stream is discarded by default. Set EPROV_EVENT_SINK to a directory
+# to keep one <case>.events file per case there.
+event_sink=${EPROV_EVENT_SINK:-/dev/null}
+
+mkdir -p "$outdir"
+(cd "$repo" && make all) > "$outdir/build.log" 2>&1 || { echo "build failed; see $outdir/build.log" >&2; exit 1; }
+[[ -f "$csv" ]] || echo "bmark,cores,loops,expected_calls,captured_calls,sent,lost,loss_pct,defense_status,ring_peak_pct,active_constraints,bm_wall" > "$csv"
+
+field() { sed -n "s/^two_level:$2 //p" "$1" | tail -1; }
+require_field() {
+    local file=$1 key=$2 value
+    value=$(field "$file" "$key")
+    [[ -n "$value" ]] || {
+        echo "missing two_level:$key in $file" >&2
+        return 1
+    }
+    printf '%s' "$value"
+}
+
+# The controller acts once the ring reaches this occupancy (byte_throttle.h).
+pressure_pct=30
+
+# The telemetry a case must show: no loss, every constraint released, a
+# consistent audit trail, every flood call counted, and the flood throttled
+# whenever the ring reached the pressure watermark. On a small host a flood
+# may never fill the ring that far; then the controller must not have fired.
+validate_case() {   # <daemon-log> <expected-calls> <captured-calls>
+    local log=$1 expected=$2 captured=$3 check key want value peak failures=0
+    local checks=(lost=0 defense_recovery=clear defense_integrity=pass
+                  defense_ring_failures=0 defense_active_constraints=0)
+    peak=$(field "$log" defense_ring_peak_pct)
+    if awk -v p="$peak" -v w="$pressure_pct" 'BEGIN { exit !(p + 0 >= w) }'; then
+        checks+=(defense_status=enforced defense_triggered=1 defense_enforced=1)
+    else
+        checks+=(defense_status=not-triggered)
+    fi
+    for check in "${checks[@]}"; do
+        key=${check%%=*}
+        want=${check#*=}
+        value=$(field "$log" "$key")
+        if [[ "$value" != "$want" ]]; then
+            echo "  $key=$value (expected $want)" >&2
+            failures=1
+        fi
+    done
+    if (( captured < expected )); then
+        echo "  captured_calls=$captured (expected at least $expected)" >&2
+        failures=1
+    fi
+    return "$failures"
+}
+
+IFS=',' read -r -a benchmarks <<< "$benchmarks_csv"
+IFS=',' read -r -a tasks_list <<< "$tasks_csv"
+for n in "${tasks_list[@]}"; do
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "invalid task count: $n" >&2; exit 1; }
+done
+for bmark in "${benchmarks[@]}"; do
+    case "$bmark" in
+        mprotect) nr=10; per_loop=2 ;;   # mprotectcode ok: 2 calls per loop
+        chmod) nr=90; per_loop=1 ;;
+        *) echo "unknown benchmark: $bmark" >&2; exit 1 ;;
+    esac
+    for n in "${tasks_list[@]}"; do
+        loops=$(( (total + n * per_loop / 2) / (n * per_loop) ))
+        name="valid-$bmark-$n"
+        echo "$(date '+%F %T') $name: $n tasks x $loops loops"
+        # Transient units do not exist before their first run; reset stale
+        # failures when present without treating absence as a harness failure.
+        sudo -n systemctl reset-failed "$name.service" "$name-logger.service" \
+            2>/dev/null || true
+        if [[ -d "$event_sink" ]]; then
+            export EPROV_EVENT_SINK="$event_sink/$name.events"
+        else
+            export EPROV_EVENT_SINK="$event_sink"
+        fi
+        if ! timeout --foreground --kill-after=120 2400 \
+                "$repo/eval/run_throttle_case" "$name" "$ring_mib" \
+                ./eval/run_"$bmark" "$n" "$loops" ok \
+                > "$outdir/$name.harness" 2>&1; then
+            echo "harness failed; see $outdir/$name.harness" >&2
+            exit 1
+        fi
+        d="$outdir/$name.daemon"
+        sent=$(require_field "$d" sent); lost=$(require_field "$d" lost)
+        [[ "$sent" =~ ^[0-9]+$ && "$lost" =~ ^[0-9]+$ ]] || {
+            echo "missing logger counters in $d" >&2
+            exit 1
+        }
+        got=$(awk -v k="$nr:" '$1 == k && $2 ~ /^[0-9]+$/ { c = $2 } END { print c + 0 }' "$d")
+        wall=$(awk '/^real/ { split($2, t, "m"); print t[1] * 60 + t[2]; exit }' "$outdir/$name.benchmark")
+        expected=$(( n * loops * per_loop ))
+        status=$(require_field "$d" defense_status)
+        peak=$(require_field "$d" defense_ring_peak_pct)
+        active=$(require_field "$d" defense_active_constraints)
+        pct=$(awk -v s="$sent" -v l="$lost" 'BEGIN { printf "%.2f", s ? 100 * l / s : 0 }')
+        echo "$bmark,$n,$loops,$expected,$got,$sent,$lost,$pct,$status,$peak,$active,$wall" >> "$csv"
+        tail -1 "$csv"
+        if ! validate_case "$d" "$expected" "$got"; then
+            echo "$name did not hold the throttling invariant; see $d" >&2
+            exit 1
+        fi
+        sleep "${EPROV_COOLDOWN_S:-30}"
+    done
+done

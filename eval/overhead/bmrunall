@@ -1,0 +1,93 @@
+#!/bin/bash
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+if (( $# < 1 )); then
+    echo "Usage: $0 <datafilename> [per_cpu_buffer [wakeup_interval [max_padding]]]" \
+         "[--benchmarks find,tar,pm,httperf]" \
+         "[--modes base,fddlw,fodlw]" && exit 1
+fi
+
+outfile="$1"
+shift
+per_cpu_buffer=""
+wakeup_interval=""
+max_padding=0
+benchmarks_csv="find,tar,pm,httperf"
+modes_csv="base,fddlw,fodlw"
+declare -a positional=()
+
+while (( $# > 0 )); do
+    case "$1" in
+        --benchmarks)
+            if (( $# < 2 )); then
+                echo "--benchmarks requires a value" >&2
+                exit 1
+            fi
+            benchmarks_csv="$2"
+            shift 2
+            ;;
+        --modes)
+            if (( $# < 2 )); then
+                echo "--modes requires a value" >&2
+                exit 1
+            fi
+            modes_csv="$2"
+            shift 2
+            ;;
+        *)
+            positional+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if (( ${#positional[@]} > 3 )); then
+    echo "too many positional arguments" >&2
+    exit 1
+fi
+per_cpu_buffer=${positional[0]:-}
+wakeup_interval=${positional[1]:-}
+max_padding=${positional[2]:-0}
+
+IFS=',' read -r -a selected_benchmarks <<< "$benchmarks_csv"
+for benchmark in "${selected_benchmarks[@]}"; do
+    case "$benchmark" in
+        find|tar|pm|httperf) ;;
+        *) echo "unknown benchmark: $benchmark" >&2; exit 1 ;;
+    esac
+done
+
+IFS=',' read -r -a selected_modes <<< "$modes_csv"
+for mode in "${selected_modes[@]}"; do
+    case "$mode" in
+        base|fddlw|fodlw) ;;
+        *) echo "unknown mode: $mode" >&2; exit 1 ;;
+    esac
+done
+
+if [[ "${outfile##*.}" != "csv" ]]; then
+    echo "data file name should have a csv suffix" && exit 1
+fi
+
+selected() {
+    [[ ",$benchmarks_csv," == *",$1,"* ]]
+}
+
+run_selected() {
+    name=$1
+    command=$2
+    loops=$3
+    if selected "$name"; then
+        "$script_dir/bmrun" "$outfile" "$command" "$loops" "$max_padding" \
+            "$per_cpu_buffer" "$wakeup_interval" "" "$modes_csv" || return 1
+    fi
+}
+
+run_selected find elevee/run_find "${EPROV_FIND_LOOPS:-288}" || exit 1
+#run_selected pm "elevee/run_pm pm-config.sm" 24 || exit 1
+run_selected httperf elevee/run_httperf 8000 || exit 1
+# kernbuild and browser are not part of this artifact: they need Linux sources
+# in eval/kernel and Firefox/xdotool/DISPLAY respectively.
+# run_selected kernbuild elevee/run_kernbuild 1 || exit 1
+# run_selected browser run_browser 1000 || exit 1

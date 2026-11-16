@@ -3,11 +3,30 @@
 
 #define MAX_SLEN 128 // Max size of string argument fetched from process memory
 #define MAX_DLEN 128 // Max size of data arguments fetched from process memory
-#define MAX_ARG 512 // 576 // Max arguments that can be logged in execve syscall
+// Shared argv+envp budget for execve. argv alone stops at 480: the tail-call
+// loops continue only while the count is below MAX_ARG-32, so they stop a
+// 32-string chunk early. envp gets what argv leaves, in chunks of 32.
+#define MAX_ARG 512
 // #define BUFSIZE 2 * TX_THRESH + 223 * MAX_DLEN // Shd be big enough for
 // execve
 #define BUFSIZE (16 * 1024 - 128) // This size ensures that the total cache size
 // will be <= 16K. This 16K bounds also limits max complexity of execve logging.
+
+// Force a value to be materialised in a register, opaque to the optimiser.
+//
+// The ringbuf size arguments below are clamped before use, but on a caller
+// path where clang can already prove the index small (the cached_toolong
+// branch refines it to <= TX_THRESH), clang 18 proves the clamp redundant,
+// deletes it, and passes the *unclamped* register to bpf_ringbuf_output. The
+// verifier refined its bound only on the copy the branch tested, so at the
+// helper call it still sees the raw u16 range and rejects the program with
+//   invalid access to map value, value_size=16392 off=128 size=65535
+// clang 14 (Ubuntu 22.04's BCC) did not do that elimination, which is why this
+// only shows up on a newer toolchain -- noble's BCC links clang 18. The
+// barrier makes the clamp survive as real instructions on both.
+#ifndef barrier_var
+#define barrier_var(x) asm volatile("" : "+r"(x))
+#endif
 
 #define SIGNING_KEY_BATCH_SIZE 131072UL
 #define SIGNING_KEY_RING_SIZE (2 * SIGNING_KEY_BATCH_SIZE)
@@ -37,8 +56,8 @@ enum StatIdx {
   SADDR_ERR = 8,
   PIPE_ERR = 9,
   MMAP_ERR = 10,
-  UNUSED_STAT_11 = 11,
-  UNUSED_STAT_12 = 12,
+  RDWR_RECORDED = 11,
+  RDWR_SUPPRESSED = 12,
   FN_TRUNC_ERR = 13,
   DATA_TRUNC_ERR = 14,
   DATA_READ_OK = 15,
@@ -56,34 +75,31 @@ enum StatIdx {
   SOCK_UNFOUND_ERR = 27,
   FDTOID_ERRS = 28,
   FDTOID_CALLS = 29,
-  UNUSED_STAT_30 = 30,
-  UNUSED_STAT_31 = 31,
-  UNUSED_STAT_32 = 32,
-  UNUSED_STAT_33 = 33,
+  SUBJINFO_ERR = 30,
+  SUBJINFO_DELETED = 31,
+  SUBJINFO_UNDELETED = 32,
+  SUBJINFO_OVERFLOW = 33,
   NUM_SUBJ_CREATED = 34,
-  UNUSED_STAT_35 = 35,
-  UNUSED_STAT_36 = 36,
-  UNUSED_STAT_37 = 37,
-  UNUSED_STAT_38 = 38,
-  UNUSED_STAT_39 = 39,
-  UNUSED_STAT_40 = 40,
-  UNUSED_STAT_41 = 41,
-  UNUSED_STAT_42 = 42,
-  UNUSED_STAT_43 = 43,
-  UNUSED_STAT_44 = 44,
-  UNUSED_STAT_45 = 45,
-  UNUSED_STAT_46 = 46,
-  UNUSED_STAT_47 = 47,
+  OBJINFO_ERR = 35,
+  OBJINFO_DELETED = 36,
+  OBJINFO_OVERFLOW = 37,
+  // NUM_OBJ_CREATED=,
+  FILE_REUSE_SUCC = 38,
+  FILE_REUSE_FAIL = 39,
+  FILE_REUSE_MISSED = 40,
+  FILEINFO_DELETED = 41,
+  FDINFO_DELETED = 42,
+  FILE_REUSE_STALE = 43,
+  FILEINFO_ERR = 44,
+  SIDOID_COLLISION = 45,
+  PER_THR_FI_SUBJ = 46,
+  DELETED_OI_IN_TMP_CACHE = 47,
   LOCK_FAIL_LOST_SYSCALLS = 48,
   UNEXP_MAP_LOOKUP_FAIL = 49,
   UNEXP_ARG_LOOKUP_FAIL = 50,
   NONLOCAL_CACHE_FLUSHES = 51,
   NONLOCAL_CACHE_CHECKS = 52,
-  UNUSED_STAT_53 = 53,
-  UNUSED_STAT_54 = 54,
-  UNUSED_STAT_55 = 55,
-  UNUSED_STAT_56 = 56,
-  UNUSED_STAT_57 = 57,
+  SUBJINFO_DELETED_RDWR = 57,
   SIGN_FAIL = 58,
   SIGN_FAIL_KEY_WINDOW = 59,
   SIGN_FAIL_ZERO_KEY = 60,
@@ -95,26 +111,32 @@ enum StatIdx {
   EXECVE_TAILCALL_ARGV_CONT_FAIL = 66,
   EXECVE_TAILCALL_ENVP_START_FAIL = 67,
   EXECVE_TAILCALL_ENVP_CONT_FAIL = 68,
-  MAX_STAT = 69
+  // Keep RB_MSGS as the total; split new counters by cache-flush cause.
+  RB_MSGS_WEIGHT = 70,
+  RB_MSGS_BYTES = 71,
+  RB_MSGS_TIME = 72,
+  // Byte accounting (--throttle): a per-thread map entry could not be
+  // created, so the record's bytes or CPU time were not charged.
+  THROTTLE_SCHED_MAP_FAIL = 73,
+  THROTTLE_TASK_MAP_FAIL = 74,
+  // The byte-accounting tail program was absent: the record was submitted
+  // unaccounted.
+  THROTTLE_FINALIZE_TAILCALL_FAIL = 75,
+  // Filtered execve (--filter-invalid): staging map full, so logged
+  // unfiltered; malformed staging or commit tail-call failure, so not logged.
+  EXEC_STAGE_MAP_FAIL = 76,
+  EXEC_STAGE_INVALID = 78,
+  EXEC_STAGE_COMMIT_TAILCALL_FAIL = 79,
+  MAX_STAT = 80
 };
 
 // Dynamic congestion control: setting log_wt to w will cause syscalls with
-// weights < w to be dropped. See further down for syscall weights.
+// weights < w to be dropped. See further down for syscall weights. Congestion
+// control is indiscriminate, try "FILTER REPEATED OPERATIONS" first.
 
 #ifdef __KERNEL__
 struct log_lv {
   u32 log_wt;
-};
-
-struct umac_info {
-  u32 *msg_words;       // next 32-bit message word for tail-call processing
-  u32 state_p1;         // running fingerprint value (mod p1)
-  u32 state_p2;         // running fingerprint value (mod p2)
-  u64 poly_key;         // polynomial/fingerprint key
-  u64 pad_key;          // one-time pad key
-  u16 remaining_words;  // remaining 32-bit words to process
-  u16 signed_bytes;     // signed payload length stored in trailer
-  u16 final_word_bytes; // bytes in final partial word, 0 if full
 };
 
 struct buf {
@@ -127,7 +149,24 @@ struct buf {
   u32 weight;
   const char *const *envp;
   const char *const *argv;
-  struct umac_info umac;
+  u32 *umac_msg_words;       // UMAC3: next 32-bit message word for tail-call
+                             // processing
+  u32 umac_state_p1;         // UMAC3: running fingerprint value (mod p1)
+  u32 umac_state_p2;         // UMAC3: running fingerprint value (mod p2)
+  u64 umac_poly_key;         // UMAC3: polynomial/fingerprint key
+  u64 umac_pad_key;          // UMAC3: one-time pad key
+  u16 umac_remaining_words;  // UMAC3: remaining 32-bit words to process
+  u16 umac_signed_bytes;     // UMAC3: signed payload length stored in trailer
+  u16 umac_final_word_bytes; // UMAC3: bytes in final partial word, 0 if full
+  // Delayed exec state; fields before tsrec are not transmitted to userspace.
+  long exec_cont_ret;
+  u32 exec_cont_sc;
+  // Byte accounting (THROTTLE): bytes of the open record group's submitted
+  // records; whether a record group is open; whether the finalizer must
+  // submit the record at d[current_record_start..idx).
+  u16 acct_bytes;
+  u8 record_group;
+  u8 pending_record;
   u64 current_ts;
   u64 lock;
   u64 start_ts;
@@ -135,11 +174,9 @@ struct buf {
   char d[BUFSIZE]; // to user level, so such fields will corrupt the message.
 };
 
-struct adaptive_latency {
-  int qlen;
-  int prev_qlen;
-  // add other needed fields.
-};
+#ifdef THROTTLE
+#include "byte_accounting_types.h"
+#endif
 
 struct signing_key_batch {
   u64 keys[SIGNING_KEY_BATCH_SIZE][2];
@@ -153,10 +190,24 @@ BPF_ARRAY(msgs_rcvd, long, 1);
 BPF_ARRAY(tx_fac, u32, 1);
 BPF_ARRAY(mystat, u64, MAX_STAT);
 BPF_ARRAY(log_level, struct log_lv, 1); // For dynamic control of events to log
-BPF_ARRAY(count, u64, 400);             // To track # of system call entries
-BPF_ARRAY(errcount, u64, 400); // # arg retrieval error for each syscall
+BPF_ARRAY(count, u64, 512);             // To track # of system call entries
+BPF_ARRAY(errcount, u64, 512); // # arg retrieval error for each syscall
 BPF_ARRAY(countexit, u64, 1);  // To track # combined system call exits
 BPF_PROG_ARRAY(tailcall, 33);  // For storing key value pair for tail call
+
+#ifdef THROTTLE
+#ifndef THROTTLE_MAX_TASKS
+#define THROTTLE_MAX_TASKS MAX_TASKS
+#endif
+// Userspace scans these per-thread totals once per policy window.
+BPF_TABLE("lru_hash", struct throttle_task_key, struct throttle_task_value,
+          throttle_tasks, THROTTLE_MAX_TASKS);
+// Zero disables keyed accounting; each nonzero value identifies one epoch.
+BPF_ARRAY(throttle_detail, u32, 1);
+// On-CPU time of threads that have produced an accounted record.
+BPF_TABLE("lru_hash", u32, struct throttle_sched_value, throttle_sched,
+          THROTTLE_MAX_TASKS);
+#endif
 
 #ifdef TAMPER_DETECT
 // This creates a circular queue of one-time UMAC keys with logical slots
@@ -200,6 +251,24 @@ BPF_ARRAY(signing_key_generated_until, u64,
 BPF_PERCPU_ARRAY(buf, struct buf, 1);
 #else
 BPF_ARRAY(buf, struct buf, NUMCPU + 1);
+#endif
+
+#ifdef FILTER_INVALID_SYSCALLS
+#if defined(TAMPER_DETECT)
+// The filter logs record pairs from one program, but with signing, each
+// record ends its program in the signer's tail call.
+#error "FILTER_INVALID_SYSCALLS cannot be combined with TAMPER_DETECT"
+#endif
+#ifndef EXEC_STAGE_SLOTS
+#define EXEC_STAGE_SLOTS 1024 // Execs in flight at once; 16 KiB each.
+#endif
+// Exec arguments staged between the entry and exit probes, keyed by the
+// task_struct address (the tid changes when a thread execs). New entries are
+// copied from the blank template.
+BPF_ARRAY(exec_stage_template, struct buf, 1);
+BPF_HASH(exec_stage_pending, u64, struct buf, EXEC_STAGE_SLOTS);
+// Execs logged unfiltered because no staging entry was free.
+BPF_TABLE("lru_hash", u64, u8, exec_unstaged, MAX_TASKS);
 #endif
 
 BPF_RINGBUF_OUTPUT(events, RINGBUF_PAGES);
@@ -394,7 +463,7 @@ BPF_RINGBUF_OUTPUT(events, RINGBUF_PAGES);
 #define EXITGRP_EN   'x' // exit_group
 #define TSMS_EN      'y'
 #define SIGNING_KEY_SEED_REC '#'   // Embedded signing-key batch seed
-#define SIGNED_RECORD_MAC_REC '@'   // Signed-length and UMAC trailer
+#define SIGNED_RECORD_MAC_REC '\\' // Signed-length and UMAC trailer
 
 #define is_err(ret)                                                            \
   ((-4095 <= ret) && (ret <= -1)) // Interprets syscall ret code.

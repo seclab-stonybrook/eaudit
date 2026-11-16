@@ -1,0 +1,12 @@
+# eprov-fallback-profile=1
+# Last-resort reference profile used only when host calibration fails.
+# install.sh retries host calibration whenever this profile is active.
+version=4
+window_us=100000
+benign_max_bytes_per_cpu_sec=3000000
+benign_max_bytes_per_wall_sec=5000000
+consumer_drain_bytes_per_wall_sec=40000000
+adversarial_max_bytes_per_wall_sec=108000000
+process_threshold_bytes_per_cpu_sec=10954451.150103323
+cgroup_threshold_bytes_per_wall_sec=14142135.62373095
+ring_buffer_seconds=1.0

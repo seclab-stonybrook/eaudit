@@ -1,0 +1,42 @@
+eLevee copies of the shared workload runners
+============================================
+
+These are eLevee's versions of five runners that also exist in eval/:
+
+    run_find  run_tar  run_pm  run_httperf  run_kernbuild
+
+They are kept here, rather than replacing the ones in eval/, because the two
+sets are not interchangeable. The versions in eval/ are what the earlier eAudit
+and Winseal evaluations measured, and eval/bmrunall (through eval/bmrun) and
+eval/log_tamper/high_load_tw call them with no explicit directory argument, so
+they depend on those defaults.
+
+The differences are not cosmetic:
+
+  run_tar     eval/ tars /usr/src by default; this copy tars /usr/lib. On a
+              typical host that is 469 MB against 9.4 GB -- a 20x difference in
+              workload volume. This copy also adds --ignore-failed-read and
+              propagates failures.
+  run_find    eval/ runs <loops> sequential find processes per task; this copy
+              runs one find per task over <loops> repeated directory arguments.
+              Same traversal count, different process and syscall profile.
+  run_pm      this copy validates its arguments, resolves paths from its own
+              location instead of the caller's, and works in a mktemp directory
+              so a run leaves nothing behind in eval/postmark/.
+
+Replacing eval/'s copies with these would silently change the workloads behind
+the other papers' published numbers; pointing eLevee's suites at eval/'s copies
+would stop eLevee's numbers reproducing, because the throttle calibration
+profile is derived from run_pm and run_httperf.
+
+Only eLevee's own drivers reference this directory:
+
+    eval/calibrate_ring
+    eval/data_loss/dataloss_all
+    eval/defense/run_benign_workloads
+    eval/reduction/reduction_all
+    eval/overhead/bmrunall
+
+They invoke them as "elevee/run_x" from eval/, and strip the directory when
+forming the benchmark label, so CSV output still reads run_find, run_tar and so
+on. Nothing outside eLevee reads this directory.

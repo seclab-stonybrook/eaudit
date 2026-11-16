@@ -1,0 +1,48 @@
+#!/bin/bash
+if (( $# != 3 )); then
+    echo "Usage: $0 <conffile> <number_of_parallel_tasks> <iterations>"
+    exit 1
+fi
+
+conf="$1"
+tasks=$2
+iter=$3
+if [[ ! "$tasks" =~ ^[1-9][0-9]*$ || ! "$iter" =~ ^[1-9][0-9]*$ ]]; then
+    echo "tasks and iterations must be positive integers"
+    exit 1
+fi
+
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+postmark_dir="$script_dir/../postmark"
+config="$postmark_dir/$conf"
+if [[ ! -f "$config" ]]; then
+    echo "postmark config not found: $conf"
+    exit 1
+fi
+make -C "$postmark_dir" postmark || { echo "build failed"; exit 1; }
+binary="$postmark_dir/postmark"
+workdir=$(mktemp -d /tmp/eprov-postmark.XXXXXX) || exit 1
+trap 'rm -rf -- "$workdir"' EXIT INT TERM
+
+do_pm() {
+    local task_dir="$workdir/$1"
+    for (( j=0; j < iter; j++ )); do
+        rm -rf -- "$task_dir"
+        mkdir "$task_dir" || return 1
+        cd "$task_dir" || return 1
+        printf 'run\n' | "$binary" "$config" || return 1
+    done
+}
+
+time (
+    pids=()
+    for (( i=0; i < tasks; i++ )); do
+        (do_pm $i) &
+        pids+=("$!")
+    done
+    status=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    exit "$status"
+)

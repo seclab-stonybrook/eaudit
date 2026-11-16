@@ -1,0 +1,40 @@
+#!/bin/bash
+# Measure eLevee data loss for benign workloads with reduction and the
+# throttling defense enabled. Every row must show zero loss (elevee_run checks
+# it); a benign workload that triggers the throttle is reported as a warning.
+set -euo pipefail
+export LC_ALL=C
+
+if (( $# < 1 )); then
+    echo "Usage: $0 <outdir> [--benchmarks find,tar,httperf,pm]" && exit 1
+fi
+
+outdir=$(realpath -m -- "$1")
+shift
+# Postmark (pm) is opt-in: it builds eval/postmark and writes under /tmp.
+benchmarks_csv="find,tar,httperf"
+while (( $# > 0 )); do
+    case "$1" in
+        --benchmarks) (( $# >= 2 )) || { echo "--benchmarks requires a value" >&2; exit 1; }; benchmarks_csv="$2"; shift 2 ;;
+        *) echo "unknown argument: $1" >&2; exit 1 ;;
+    esac
+done
+IFS=',' read -r -a selected_benchmarks <<< "$benchmarks_csv"
+for name in "${selected_benchmarks[@]}"; do
+    case "$name" in find|tar|pm|httperf) ;; *) echo "unknown benchmark: $name" >&2; exit 1;; esac
+done
+mkdir -p "$outdir"
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+calibration=${EPROV_RING_CALIBRATION:-/etc/eprov-ring-v4.calibration}
+logger_flags="--throttle --throttle-calibration $calibration"
+
+run_selected() {
+    [[ ",$benchmarks_csv," == *",$1,"* ]] || return 0
+    local csv="$outdir/benign-elevee.csv"
+    "$script_dir/elevee_run" "$csv" "$2" "$3" "$logger_flags"
+}
+
+run_selected httperf elevee/run_httperf 3000
+run_selected pm "elevee/run_pm pm-config.sm" 24
+run_selected find elevee/run_find "${EPROV_FIND_LOOPS:-288}"
+run_selected tar elevee/run_tar 144

@@ -1,0 +1,205 @@
+#!/bin/bash
+# Run one throttling case. The logger and the workload run in separate
+# transient systemd units, so the controller has an isolated, CPU-enabled
+# cgroup to throttle. Outputs in EPROV_RESULT_DIR (default
+# /tmp/eprov-throttle-results): <case>.daemon (logger output), <case>.benchmark
+# (workload output) and <case>.events (audit stream, or EPROV_EVENT_SINK).
+#
+# Environment: EPROV_THROTTLE_MODE=enforce|observe|off (default enforce),
+# EPROV_RING_CALIBRATION (default /etc/eprov-ring-v4.calibration),
+# EPROV_REDUCTION_MODE=base|fddlw|fodlw (default fodlw), EPROV_THROTTLE_WINDOW_US,
+# EPROV_POST_WORKLOAD_S (hold after the workload, default 35),
+# EPROV_READY_TIMEOUT_S (default 360), EPROV_DEBUG_RING, EPROV_DEBUG_WINDOWS,
+# EPROV_DEBUG_TASK_WINDOWS (forwarded to the logger).
+
+set -euo pipefail
+
+if (( $# < 3 )); then
+    echo "Usage: $0 <case-name> <ring-mib> <command> [args ...]"
+    echo "ring-mib is a power of two from 1 to 1024"
+    exit 1
+fi
+
+name=$1
+ring_mb=$2
+shift 2
+
+if [[ ! "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+    echo "case-name contains unsafe characters"
+    exit 1
+fi
+if [[ ! "$ring_mb" =~ ^(1|2|4|8|16|32|64|128|256|512|1024)$ ]]; then
+    echo "ring size must be a power of two from 1 to 1024 MiB"
+    exit 1
+fi
+if ! sudo -n true 2>/dev/null; then
+    echo "sudo authentication is required; run 'sudo -v' first"
+    exit 1
+fi
+
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(cd -- "$script_dir/.." && pwd)
+result_dir=${EPROV_RESULT_DIR:-/tmp/eprov-throttle-results}
+ready_timeout_s=${EPROV_READY_TIMEOUT_S:-360}
+if [[ ! "$ready_timeout_s" =~ ^[1-9][0-9]*$ ]]; then
+    echo "EPROV_READY_TIMEOUT_S must be a positive integer"
+    exit 1
+fi
+post_workload_s=${EPROV_POST_WORKLOAD_S:-35}
+if [[ ! "$post_workload_s" =~ ^[0-9]+$ ]]; then
+    echo "EPROV_POST_WORKLOAD_S must be a non-negative integer"
+    exit 1
+fi
+mkdir -p "$result_dir"
+
+summary="$result_dir/$name.daemon"
+benchmark="$result_dir/$name.benchmark"
+events=${EPROV_EVENT_SINK:-"$result_dir/$name.events"}
+outputs=("$summary" "$benchmark")
+if [[ -z "${EPROV_EVENT_SINK:-}" ]]; then
+    outputs+=("$events")
+fi
+for output in "${outputs[@]}"; do
+    if [[ -e "$output" ]]; then
+        echo "refusing to overwrite existing result: $output"
+        exit 1
+    fi
+done
+
+cd "$repo"
+throttle_mode=${EPROV_THROTTLE_MODE:-enforce}
+reduction_mode=${EPROV_REDUCTION_MODE:-fodlw}
+throttle_window_us=${EPROV_THROTTLE_WINDOW_US:-4000}
+if [[ ! "$throttle_window_us" =~ ^[1-9][0-9]*$ ]]; then
+    echo "EPROV_THROTTLE_WINDOW_US must be a positive integer"
+    exit 1
+fi
+throttle_args=()
+case "$reduction_mode" in
+    base) reduction_args=(-i) ;;
+    fddlw) reduction_args=(-fd) ;;
+    fodlw) reduction_args=(-fo) ;;
+    *) echo "EPROV_REDUCTION_MODE must be base, fddlw, or fodlw"; exit 1 ;;
+esac
+if [[ "$throttle_mode" == observe ]]; then
+    throttle_args+=(--throttle-observe)
+elif [[ "$throttle_mode" == enforce ]]; then
+    calibration=${EPROV_RING_CALIBRATION:-/etc/eprov-ring-v4.calibration}
+    throttle_args+=(--throttle --throttle-calibration "$calibration")
+elif [[ "$throttle_mode" != off ]]; then
+    echo "EPROV_THROTTLE_MODE must be observe, enforce, or off"
+    exit 1
+fi
+# Without a controller there is no readiness line; wait for the first record.
+ready_pattern='^Throttle controller ready$'
+if [[ "$throttle_mode" == off ]]; then
+    ready_pattern='^Logprinter:'
+fi
+
+# Waiting for the logger uses bash builtins only: a process the harness
+# executes while BCC is still attaching programs fails a tail call and is
+# counted against the run.
+exec {pause_fd}<> <(:)
+pause() { read -r -t "$1" -u "$pause_fd" || true; }
+file_has_line() {   # <file> <regex>
+    local line
+    [[ -e "$1" ]] || return 1
+    while IFS= read -r line; do
+        [[ $line =~ $2 ]] && return 0
+    done < "$1"
+    return 1
+}
+logger_alive() {
+    local stat
+    read -r stat 2>/dev/null < "/proc/$logger_pid/stat" || return 1
+    [[ ${stat##*) } != Z* ]]
+}
+
+# Transient services give both the logger and workload isolated, CPU-enabled
+# cgroups. The service manager is not involved in target discovery or quota
+# enforcement; the controller uses the unified-v2 filesystem directly.
+logger_unit="$name-logger"
+service_env=()
+for variable in EPROV_DEBUG_RING EPROV_DEBUG_WINDOWS EPROV_DEBUG_TASK_WINDOWS; do
+    if [[ -v "$variable" ]]; then
+        service_env+=(--setenv="$variable=${!variable}")
+    fi
+done
+# Failed transient units remain loaded until reset and otherwise prevent a
+# later run from reusing the same case name.
+sudo -n systemctl reset-failed "$logger_unit.service" "$name.service" \
+    2>/dev/null || true
+sudo -n systemd-run --quiet --wait --pipe --service-type=exec \
+    --unit="$logger_unit" --property=WorkingDirectory="$repo" \
+    --property=CPUWeight=100 \
+    "${service_env[@]}" \
+    ./ecapd -m two_level: -s -v2 -b 1.6 -r "$ring_mb" -w 8 \
+    -C "${reduction_args[@]}" --throttle-window-us "$throttle_window_us" \
+    "${throttle_args[@]}" \
+    -- -C "$events" >"$summary" 2>&1 &
+logger_pid=$!
+
+stop_logger() {
+    sudo -n pkill -INT -f "^python3 eauditd.py.*$events$" 2>/dev/null || true
+    for ((i = 0; i < 180; i++)); do
+        logger_alive || break
+        pause 0.5
+    done
+    if logger_alive; then
+        sudo -n pkill -KILL -f "^python3 eauditd.py.*$events$" 2>/dev/null || true
+    fi
+    sudo -n systemctl stop "$logger_unit.service" 2>/dev/null || true
+    wait "$logger_pid" 2>/dev/null || true
+}
+stop_workload() {
+    sudo -n systemctl stop "$name.service" 2>/dev/null || true
+}
+cleanup() {
+    stop_workload
+    stop_logger
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+ready=0
+for ((i = 0; i < ready_timeout_s * 2; i++)); do
+    if file_has_line "$summary" "$ready_pattern"; then
+        ready=1
+        break
+    fi
+    logger_alive || break
+    pause 0.5
+done
+if (( ! ready )); then
+    if logger_alive; then
+        echo "logger did not become ready within ${ready_timeout_s}s; see $summary"
+    else
+        echo "logger exited before becoming ready; see $summary"
+    fi
+    mapfile -t log_lines < "$summary"
+    first=$(( ${#log_lines[@]} > 20 ? ${#log_lines[@]} - 20 : 0 ))
+    printf '  | %s\n' "${log_lines[@]:first}"
+    exit 1
+fi
+if [[ "$throttle_mode" == off ]]; then
+    # The first record can precede eauditd.py re-enabling logging (~2.1s).
+    pause 3
+else
+    pause 1
+fi
+
+sudo -n systemd-run --quiet --wait --pipe --service-type=exec \
+    --unit="$name" --property=User="$(id -un)" \
+    --property=WorkingDirectory="$repo" \
+    --property=CPUWeight=100 \
+    /bin/bash -c 'hold=$1; shift; "$@"; status=$?; sleep "$hold"; exit $status' \
+    bash "$post_workload_s" "$@" \
+    >"$benchmark" 2>&1
+
+stop_logger
+trap - EXIT INT TERM
+
+grep -nE "Throttle (process|cgroup|timing|ring peak|controller)|Throttled |Restored |Calls,|Dropped data|two_level:lost|^real|attack=" \
+    "$summary" "$benchmark" || true
+echo "results=$result_dir name=$name ring_mib=$ring_mb"

@@ -1,0 +1,82 @@
+#!/bin/bash
+# Measure data loss under invalid-syscall floods: unprotected eAudit first,
+# then eLevee with --filter-invalid. Every appended row must parse, and the
+# eLevee rows must show zero loss.
+set -euo pipefail
+export LC_ALL=C
+
+if (( $# < 1 )); then
+    echo "Usage: $0 <outdir> [--benchmarks rename,kill,execve,clone]" \
+         "[--systems eaudit,elevee]" && exit 1
+fi
+
+outdir=$(realpath -m -- "$1")
+shift
+benchmarks_csv="rename,kill,execve,clone"
+systems_csv="eaudit,elevee"
+while (( $# > 0 )); do
+    case "$1" in
+        --benchmarks) (( $# >= 2 )) || { echo "--benchmarks requires a value" >&2; exit 1; }; benchmarks_csv="$2"; shift 2 ;;
+        --systems) (( $# >= 2 )) || { echo "--systems requires a value" >&2; exit 1; }; systems_csv="$2"; shift 2 ;;
+        *) echo "unknown argument: $1" >&2; exit 1 ;;
+    esac
+done
+IFS=',' read -r -a selected_benchmarks <<< "$benchmarks_csv"
+for name in "${selected_benchmarks[@]}"; do
+    case "$name" in rename|kill|execve|clone) ;; *) echo "unknown benchmark: $name" >&2; exit 1;; esac
+done
+IFS=',' read -r -a selected_systems <<< "$systems_csv"
+for system in "${selected_systems[@]}"; do
+    case "$system" in eaudit|elevee) ;; *) echo "unknown system: $system" >&2; exit 1;; esac
+done
+mkdir -p "$outdir"
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+target_calls=${EPROV_TARGET_CALLS:-80000000}
+[[ "$target_calls" =~ ^[1-9][0-9]*$ ]] || { echo "EPROV_TARGET_CALLS must be positive" >&2; exit 1; }
+
+# Rows appended from <first-row> on must parse; with <strict> they must also
+# report no loss. Columns: bmark,trial,padding,cores,bm_wall,bm_usr,bm_sys,
+# ag_usr,ag_sys,sc,sent,lost,scsize,cachesize,p,w,loss_pct.
+check_rows() {   # <csv> <first-row> <bmark> <strict>
+    awk -F, -v first="$2" -v bmark="$3" -v strict="$4" '
+        NR == 1 || NR < first { next }
+        NF != 17 || $1 != bmark || $12 !~ /^[0-9]+$/ {
+            print "unparseable row " NR ": " $0 > "/dev/stderr"
+            bad = 1
+            next
+        }
+        strict && $12 != 0 {
+            print "data loss in row " NR ": lost=" $12 > "/dev/stderr"
+            bad = 1
+        }
+        END { exit bad }' "$1"
+}
+
+run_system() {   # <csv> <runner> <command> <strict> [runner flags]
+    local csv=$1 runner=$2 command=$3 strict=$4 first=1
+    shift 4
+    [[ ! -f "$csv" ]] || first=$(( $(wc -l < "$csv") + 1 ))
+    "$runner" "$csv" "$command" "$target_calls" "$@"
+    check_rows "$csv" "$first" "$command" "$strict" || {
+        echo "$command rows in $csv failed validation" >&2
+        return 1
+    }
+}
+
+run_selected() {
+    local name=$1 command=$2
+    [[ ",$benchmarks_csv," == *",$name,"* ]] || return 0
+    if [[ ",$systems_csv," == *",eaudit,"* ]]; then
+        run_system "$outdir/invalid-eaudit.csv" \
+            "$script_dir/../data_loss/dataloss_run" "$command" 0
+    fi
+    if [[ ",$systems_csv," == *",elevee,"* ]]; then
+        run_system "$outdir/invalid-elevee.csv" \
+            "$script_dir/elevee_run" "$command" 1 --filter-invalid
+    fi
+}
+
+run_selected rename run_rename
+run_selected kill run_kill_inv
+run_selected execve run_execve
+run_selected clone run_clone3

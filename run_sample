@@ -1,0 +1,86 @@
+#!/bin/bash
+# Run one bounded representative case on the provisioned VM from every
+# maintained experiment family.
+set -euo pipefail
+
+REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$REPO/scripts/artifact_common.sh"
+ORIGINAL_ARGS=("$@")
+
+output=""
+preflight_only=0
+while (( $# )); do
+    case "$1" in
+        --output) (( $# >= 2 )) || { echo "--output needs a path" >&2; exit 2; }; output=$2; shift 2 ;;
+        --preflight-only) preflight_only=1; shift ;;
+        -h|--help)
+            echo "Usage: ./run_sample [--output DIR] [--preflight-only]"
+            exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+artifact_init sample "$output" "${ORIGINAL_ARGS[@]}"
+echo "Results: $RESULT_DIR"
+
+preflight_reset
+preflight_runtime
+preflight_finish
+(( preflight_only )) && exit 0
+start_sudo_keepalive
+trap stop_sudo_keepalive EXIT INT TERM
+sample_find_loops=${EPROV_SAMPLE_FIND_LOOPS:-12}
+sample_find_dir=${EPROV_SAMPLE_FIND_DIR:-/usr/include}
+sample_cooldown=${EPROV_SAMPLE_COOLDOWN_S:-1}
+
+run_step build make -C "$REPO" all
+
+run_step baseline-loss env MIN_CORES=12 MAX_CORES=12 \
+    EPROV_FIND_LOOPS="$sample_find_loops" EPROV_COOLDOWN_S="$sample_cooldown" \
+    EPROV_FIND_DIR="$sample_find_dir" \
+    "$REPO/eval/data_loss/dataloss_all" "$RESULT_DIR/baseline-loss.csv" --benchmarks find
+
+run_step reduction env EPROV_FIND_LOOPS="$sample_find_loops" \
+    EPROV_FIND_DIR="$sample_find_dir" EPROV_COOLDOWN_S="$sample_cooldown" \
+    "$REPO/eval/reduction/reduction_all" \
+    "$RESULT_DIR/reduction.csv" --benchmarks find
+if ! awk -F, '$2 == "fddlw" {fd=1} $2 == "fodlw" {fo=1} END {exit !(fd && fo)}' "$RESULT_DIR/reduction.csv"; then
+    echo "reduction.csv is missing fddlw or fodlw rows" >&2
+    exit 1
+fi
+
+run_step overhead env MIN_CORES=8 MAX_CORES=8 EPROV_FIND_LOOPS="$sample_find_loops" \
+    EPROV_FIND_DIR="$sample_find_dir" EPROV_COOLDOWN_S="$sample_cooldown" \
+    EPROV_LONG_COOLDOWN_S="$sample_cooldown" \
+    "$REPO/eval/overhead/bmrunall" "$RESULT_DIR/overhead.csv" \
+    --benchmarks find --modes base,fddlw,fodlw
+
+sample_calls=${EPROV_SAMPLE_CALLS:-1000000}
+# The valid-syscall defense needs a workload long enough for the throttle
+# controller to arm; at sample scale the run is ~0.5s and a few hundred bytes
+# escape during startup, failing the zero-loss invariant. Use the full load.
+valid_calls=${EPROV_SAMPLE_VALID_CALLS:-80000000}
+# The throttling experiments need an active profile: a no-op on a provisioned
+# host; otherwise measure this host, falling back to the bundled profile.
+run_step calibration "$REPO/scripts/ensure_calibration.sh" --results "$RESULT_DIR/calibration"
+
+run_step invalid-defense env MIN_CORES=12 MAX_CORES=12 EPROV_TARGET_CALLS="$sample_calls" \
+    EPROV_COOLDOWN_S="$sample_cooldown" \
+    "$REPO/eval/defense/run_invalid_syscalls" "$RESULT_DIR/defense" --benchmarks kill --systems eaudit,elevee
+
+run_step valid-defense env EPROV_TARGET_CALLS="$valid_calls" \
+    EPROV_COOLDOWN_S="$sample_cooldown" EPROV_POST_WORKLOAD_S=2 \
+    "$REPO/eval/defense/run_valid_syscalls" "$RESULT_DIR/defense" --benchmarks mprotect --tasks 12
+
+run_step benign-defense env MIN_CORES=12 MAX_CORES=12 \
+    EPROV_FIND_LOOPS="$sample_find_loops" EPROV_COOLDOWN_S="$sample_cooldown" \
+    EPROV_FIND_DIR="$sample_find_dir" \
+    "$REPO/eval/defense/run_benign_workloads" "$RESULT_DIR/defense" --benchmarks find
+
+# The controller profile is deliberately not part of the sample suite: it
+# needs a sustained flood (20 M mprotect calls, about 100 s) to show the quota
+# trajectory and keeps its multi-GiB event stream under /tmp. Run it on its
+# own at full scale:
+#   ./eval/defense/run_throttling_profile OUT/throttling-profile.csv
+
+echo "Sample suite complete: $RESULT_DIR"

@@ -1,0 +1,237 @@
+#!/bin/bash
+
+#******************************************************************************
+#  Copyright 2022-23 The eAudit contributors
+#******************************************************************************
+# This file is part of eAudit.
+#
+# eAudit is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 3 of the License, or (at your option) any later
+# version.
+#
+# eAudit is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+# A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along with
+# eAudit. If not, see <https://www.gnu.org/licenses/>.
+#****************************************************************************
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+eval_dir=$(cd -- "$script_dir/.." && pwd)
+repo=$(cd -- "$eval_dir/.." && pwd)
+
+#core_ct=`nproc`
+core_ct=24
+iterations=1
+pcpu_buf=1.6
+wakeup_int=8
+max_padding=0
+bmark_cmd="elevee/run_pm pm-config.sm"
+bmark_loops=$core_ct
+rbuf=64
+
+if [[ $# == 0 || "x$1" == 'x-h' || "x$1" == 'x-help' || "x$1" == 'x--help' ]]; then
+   echo "Usage: $0 outfile [benchmark_cmd [benchmark_loops [max_padding "
+   echo "                       [per_cpu_buffer [wakeup_interval [iterations [modes]]]]]]]"
+   echo "Defaults: benchmark_cmd=$bmark_cmd, benchmark_loops=$bmark_loops, max_padding=$max_padding, "
+   echo "          per_cpu_buffer=$pcpu_buf, wakeup_interval=$wakeup_int, iterations=$iterations,"
+   echo "          modes=base,fddlw,fodlw"
+   exit 1
+fi
+
+outfile=$(realpath -m -- "$1")
+bmark_cmd=${2:-$bmark_cmd}
+bmark_loops=${3:-$bmark_loops}
+max_padding=${4:-$max_padding}
+pcpu_buf=${5:-$pcpu_buf}
+wakeup_int=${6:-$wakeup_int}
+iterations=${7:-$iterations}
+modes_csv=${8:-base,fddlw,fodlw}
+# eLevee runs the shared workloads from eval/elevee/, so strip any directory:
+# the benchmark label in the CSV stays the bare runner name.
+bmark_nm=$(basename "$(echo "$bmark_cmd" | awk '{print $1}')")
+
+IFS=',' read -r -a modes <<< "$modes_csv"
+for mode in "${modes[@]}"; do
+    if [[ "$mode" != base && "$mode" != fddlw && "$mode" != fodlw ]]; then
+        echo "modes must contain only base,fddlw,fodlw" >&2
+        exit 1
+    fi
+done
+
+tmpnm=$(basename -- "$outfile" .csv)
+logfile="/tmp/$tmpnm.log"
+bmoutfile="/tmp/$tmpnm.bm"
+agoutfile="/tmp/$tmpnm.ag"
+diag_prefix="eaudit_diagnostic:"
+
+( cd "$repo" && make all ) || exit 1
+
+# Workload commands such as run_find and run_pm live in eval/.
+cd "$eval_dir" || exit 1
+
+if [[ "${outfile##*.}" != "csv" ]]; then
+    echo "outfile should have a csv suffix" && exit 1
+fi
+
+bmark_stats() {
+  elapsedt=`egrep -a ^real $bmoutfile | awk 'NR==1 {print $2}' | awk '{print (($1 * 60) + $2)}' FS='m'`;
+  usert=`grep -a ^user $bmoutfile | awk 'NR==1 {print $2}' | awk '{print (($1 * 60) + $2)}' FS='m'`;
+  syst=`grep -a ^sys $bmoutfile | awk 'NR==1 {print $2}' | awk '{print (($1 * 60) + $2)}' FS='m'`;
+  last_bm_wall=$elapsedt
+  echo -n "$elapsedt,$usert,$syst," >> $outf
+}
+
+bmark() {
+    # echo ./$*
+    if ! ./$* >& $bmoutfile; then
+        echo "workload failed: ./$*; see $bmoutfile" >&2
+        tail -3 "$bmoutfile" >&2
+        return 1
+    fi
+    bmark_stats
+}
+
+agent_stats() {
+    # Truncates minutes field, fix if runs are really long !!!!
+    usert=`grep -a user $agoutfile | awk '{print $1}' FS='user'`;
+    syst=`grep -a user $agoutfile | awk '{print $2}' FS=' ' | awk '{print $1}' FS='system'`;
+    echo -n "$usert,$syst," >> $outf
+
+    if (( $# > 1 )); then
+        syscalls=$(grep -a ${diag_prefix}syscalls $agoutfile | awk '{print $2}' )
+        sent=$(grep -a ${diag_prefix}sent $agoutfile | awk '{print $2}' )
+        lost=$(grep -a ${diag_prefix}lost $agoutfile | awk '{print $2}' )
+        avgcallsize=$(grep -a ${diag_prefix}avgcallsize $agoutfile| awk '{print $2}')
+        avgcachesize=$(grep -a \
+                      ${diag_prefix}avgcachesize $agoutfile | awk '{print $2}' )
+        avgp=$(grep -a ${diag_prefix}avgp $agoutfile | awk '{print $2}' )
+        avgw=$(grep -a ${diag_prefix}avgw $agoutfile | awk '{print $2}' )
+        echo -n "$syscalls,$sent,$lost,$avgcallsize,$avgcachesize,$avgp,$avgw," \
+             >> $outf
+    fi
+}
+
+agent() {
+    args=(-m "$diag_prefix" -s -v2 -b "$pcpu_buf" -r "$rbuf" -w "$wakeup_int" -C)
+    printf 'args:'
+    printf ' %q' "${args[@]}"
+    printf '\n'
+    mode_args=()
+    if [[ "$mode" == base ]]; then
+        mode_args=(-i)
+    elif [[ "$mode" == fddlw ]]; then
+        mode_args=(-fd)
+    elif [[ "$mode" == fodlw ]]; then
+        mode_args=(-fo)
+    fi
+    ( cd "$repo" && ./ecapd "${args[@]}" "${mode_args[@]}" -- -C "$logfile" \
+        >& "$agoutfile" ) &
+    launcher_pid=$!
+    # BPF compile/load takes 13-30s and varies by mode, so wait until the
+    # consumer prints its first "Logprinter:" line (first record received)
+    # instead of sleeping a fixed time.
+    ready=0
+    for (( t=0; t < 480; t++ )); do
+        if grep -aq "^Logprinter:" "$agoutfile" 2>/dev/null; then
+            ready=1
+            break
+        fi
+        kill -0 "$launcher_pid" 2>/dev/null || break
+        sleep 0.5
+    done
+    if (( ! ready )); then
+        echo "logger not ready after 240s or exited; see $agoutfile" >&2
+        wait "$launcher_pid" 2>/dev/null || true
+        return 1
+    fi
+    # The first record can arrive during the ~2.1s pause before eauditd.py
+    # re-enables logging, so allow for that before starting the workload.
+    sleep 3
+    agent_pid=$(ps -eo pid=,args= | awk -v logfile="$logfile" \
+        '$2 == "python3" && $3 == "eauditd.py" && $NF == logfile {print $1}')
+    if [[ ! "$agent_pid" =~ ^[0-9]+$ ]]; then
+        echo "logger failed to start; see $agoutfile" >&2
+        wait "$launcher_pid" 2>/dev/null || true
+        return 1
+    fi
+    shift
+    bmark_rc=0
+    if (( $# > 1 )); then
+        bmark $* || bmark_rc=1
+    fi
+
+    wrapper=sudo
+    if (( `id -u` == 0 )); then
+        wrapper=
+    fi
+    $wrapper kill "$agent_pid" || echo "failed: $wrapper kill $agent_pid"
+    # Wait for the logger to drain and print its summary before parsing it.
+    wait "$launcher_pid" 2>/dev/null || true
+    (( bmark_rc == 0 )) || return 1
+    agent_stats $*
+}
+
+loop_body_abort() {
+    [[ "$outf" == /dev/null ]] || truncate -s "$row_start" "$outf"
+}
+
+loop_body() {
+    # Remember where this row starts so a failed run leaves no partial line.
+    row_start=0
+    [[ "$outf" == /dev/null || ! -f "$outf" ]] || row_start=$(stat -c %s "$outf")
+    echo -n "$bmark_nm,$mode,$i,$padding,$n," >> $outf
+    echo -n "mode=$mode i=$i	n=$n	pad=$padding:	benchmark "
+    # Keep the total workload roughly constant, regardless of the # of cores 
+    # used: so, 1-core load iterates 12 times, while a 12-core load iterates once.
+    # Adding $n/2 to numerator meand we round rather than truncate. 
+    bmark $bmark_cmd $n $(( ($bmark_loops + $n/2)/$n )) || {
+        loop_body_abort; return 1; }
+    base_bm_wall=$last_bm_wall
+    sleep "${EPROV_COOLDOWN_S:-30}" # Some time for caches to clear?
+    echo -n "agent "
+    agent $padding || { loop_body_abort; return 1; }
+    echo -n "both"
+    agent $padding $bmark_cmd $n $(( ($bmark_loops + $n/2)/$n )) || {
+        loop_body_abort; return 1; }
+    overhead_pct=$(awk -v bm_wall="$last_bm_wall" -v base_bm_wall="$base_bm_wall" \
+        'BEGIN { printf "%.2f", (bm_wall / base_bm_wall - 1) * 100 }')
+    sleep "${EPROV_LONG_COOLDOWN_S:-45}" # Some time for caches to clear?
+    echo ""
+    echo "core=$n,mode=$mode,bmark=${bmark_nm}(${n}X$(( (bmark_loops + n/2)/n ))),base_bmwall=$base_bm_wall,bmwall=$last_bm_wall,overhead_pct=$overhead_pct,data_loss=${lost:-}"
+    echo "$overhead_pct" >> $outf
+}
+
+n=${MIN_CORES:-$core_ct}
+padding=0
+i=Warmup
+outf=/dev/null
+mode=base
+loop_body || exit 1
+outf=$outfile
+
+if [ ! -f "$outf" ]; then
+    echo "bmark,mode,trial,padding,cores,base_bm_wall,base_bm_usr,base_bm_sys," \
+         "base_ag_usr,base_ag_sys,bm_wall,bm_usr,bm_sys," \
+         "ag_usr,ag_sys,sc,sent,lost,scsize,cachesize,p,w,overhead_pct" > $outf
+fi
+
+# MIN_CORES/MAX_CORES env vars override the core sweep range (default 8..core_ct).
+max_cores=${MAX_CORES:-$core_ct}
+for (( i=0; i < $iterations; i++ )); do
+    for mode in "${modes[@]}"; do
+        for (( n=${MIN_CORES:-8}; n <= max_cores; n+=n )); do
+            for (( padding=0; padding <= max_padding; padding+=32 )); do
+                loop_body
+            done
+        done
+        if (( n > max_cores && n < 2*max_cores )); then # handle cases where max_cores isn't 2^k
+            n=$max_cores
+            for (( padding=0; padding <= max_padding; padding+=32 )); do
+                loop_body
+            done
+        fi
+    done
+done

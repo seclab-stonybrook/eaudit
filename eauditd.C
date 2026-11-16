@@ -1,4 +1,5 @@
 #include <iostream>
+#include <algorithm>
 #include <string>
 #include <fstream>
 #include <stdint.h>
@@ -13,13 +14,37 @@
 #include <signal.h>
 #include <cassert>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <grp.h>
 #include <pthread.h>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <condition_variable>
+#include <climits>
+#include <deque>
+#include <filesystem>
+#include <linux/bpf.h>
+#include <mutex>
+#include <sched.h>
+#include <sstream>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "eauditd.h"
 #include "eauditk.h"
+#include "cgroup_v2.h"
+#include "byte_throttle.h"
 
 using namespace std;
+
+#ifdef CAPTURE_ONLY
+#include "throttle_controller.h"
+#endif
 
 #ifdef CAPTURE_ONLY
 #include "cmdln.C"
@@ -169,7 +194,7 @@ static void gettime(clockid_t cid, uint64_t& ts) {
 
 uint64_t killtime;
 void
-tsighandler(int sig) {
+tsighandler(int) {
    gettime(CLOCK_MONOTONIC, killtime);
    return;
 }
@@ -284,7 +309,11 @@ long init_consumer(int argc, const char* argv[]) {
    // default max_cache_time of about 1 ms, this makes flushInterval about 3 ms.
    // user_flushInterval is different: it is only the optional user-provided
    // override from "-f <seconds>", and replaces flushInterval when set.
-   flushInterval = (3 * strtof(argv[1], NULL) / 1e9);  
+   //
+   // argv[1] (max_cache_time) is omitted when percpu_cache is on, leaving
+   // argc == 1; flushInterval <= 0 already means "no time-based flushing"
+   // elsewhere in this file, so default to that instead of reading past argv.
+   flushInterval = (argc > 1) ? (3 * strtof(argv[1], NULL) / 1e9) : 0;
    parseCmdLine(argc, argv);
    if (user_flushInterval > 0) 
       flushInterval = user_flushInterval;  
@@ -323,7 +352,7 @@ long init_consumer(int argc, const char* argv[]) {
 
 // @@@@ TODO: Write a header record that includes all config params
 long
-logprinter(void *x, void *buf, int sz) {
+logprinter(void *, void *buf, int sz) {
    static long tsync_n=-1000*1000*1000;
    if (sz <= 0) {
       fprintf(stderr, "*********** Invalid data size %d\n", sz);
@@ -336,6 +365,12 @@ logprinter(void *x, void *buf, int sz) {
          fprintf(stderr, "UNEXPECTED MSG START %c\n", *(char*)buf);
    }
 
+#ifdef CAPTURE_ONLY
+   struct ConsumedBytes {
+      int bytes;
+      ~ConsumedBytes() { eprov::consumed_record_bytes.fetch_add(bytes, memory_order_relaxed); }
+   } consumed{max(0, sz - 8)};
+#endif
    nbytes += (unsigned)sz;
 
    if (!(ncalls & 0xfffff))

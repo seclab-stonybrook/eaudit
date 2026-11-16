@@ -1,0 +1,36 @@
+#!/bin/bash
+if (( $# != 2 )); then
+    echo "Usage: $0 <number_of_parallel_tasks> <iterations>"
+    exit 1
+fi
+
+tasks=$1
+iter=$2
+if [[ ! "$tasks" =~ ^[1-9][0-9]*$ || ! "$iter" =~ ^[1-9][0-9]*$ ]]; then
+    echo "tasks and iterations must be positive integers"
+    exit 1
+fi
+
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+cd "$script_dir/../httperf" || { echo "httperf directory not found"; exit 1; }
+rate=${HTTPERF_RATE:-50}
+# A rate of 70 is somewhat faster (maybe 20%) but stick to 50 as we seem to
+# have been using it in a number of measurements so far.
+
+do_httperf() {
+    httperf --client="$1/$2" --hog --server localhost --port 81 \
+        --wsesslog="$3,0,uris.txt" --rate "$4"
+}
+
+time (
+    pids=()
+    for (( i=0; i < $tasks; i++ )); do
+         (do_httperf $i $tasks $iter $rate ) &
+         pids+=("$!")
+    done
+    status=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || status=1
+    done
+    exit "$status"
+)

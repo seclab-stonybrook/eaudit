@@ -1,0 +1,270 @@
+#!/bin/bash
+
+#******************************************************************************
+#  Copyright 2022-23 The eAudit contributors
+#******************************************************************************
+# This file is part of eAudit.
+#
+# eAudit is free software: you can redistribute it and/or modify it under the
+# terms of the GNU General Public License as published by the Free Software
+# Foundation, either version 3 of the License, or (at your option) any later
+# version.
+#
+# eAudit is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+# A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along with
+# eAudit. If not, see <https://www.gnu.org/licenses/>.
+#****************************************************************************
+
+#core_ct=`nproc`
+core_ct=384
+iterations=1
+pcpu_buf=1.6
+wakeup_int=8
+max_padding=0
+bmark_cmd="elevee/run_pm pm-config.sm"
+bmark_loops=$core_ct
+rbuf=${EPROV_RING_MIB:-128}
+
+if [[ $# == 0 || "x$1" == 'x-h' || "x$1" == 'x-help' || "x$1" == 'x--help' ]]; then
+   echo "Usage: $0 outfile benchmark_cmd benchmark_loops [logger_flags]"
+   echo "Runs eLevee fodlw (-fo [logger_flags]) without systemd, 12..384 tasks."
+   echo "Defaults: benchmark_cmd=$bmark_cmd, benchmark_loops=$bmark_loops, max_padding=$max_padding, "
+   echo "          per_cpu_buffer=$pcpu_buf, wakeup_interval=$wakeup_int, iterations=$iterations"
+   exit 1
+fi
+
+outfile=$(realpath -m -- "$1")
+bmark_cmd=${2:-$bmark_cmd}
+bmark_loops=${3:-$bmark_loops}
+read -r -a extra_flags <<< "${4:-}"
+throttling=0
+for flag in "${extra_flags[@]}"; do
+    [[ "$flag" == --throttle ]] && throttling=1
+done
+# eLevee runs the shared workloads from eval/elevee/, so strip any directory:
+# the benchmark label in the CSV stays the bare runner name.
+bmark_nm=$(basename "$(echo "$bmark_cmd" | awk '{print $1}')")
+
+cd "$(dirname -- "$0")/.." || exit 1
+
+tmpnm=$(basename -- "$outfile" .csv)
+# The results come from the logger's counters, so the captured stream is
+# discarded unless EPROV_EVENT_SINK names a file.
+logfile=${EPROV_EVENT_SINK:-/dev/null}
+bmoutfile="/tmp/$tmpnm.bm"
+agoutfile="/tmp/$tmpnm.ag"
+diag_prefix="eaudit_diagnostic:"
+
+# Waiting for the logger uses bash builtins only (see agent()).
+exec {pause_fd}<> <(:)
+pause() { read -r -t "$1" -u "$pause_fd" || true; }
+file_has_line() {   # <file> <regex>
+    local line
+    [[ -e "$1" ]] || return 1
+    while IFS= read -r line; do
+        [[ $line =~ $2 ]] && return 0
+    done < "$1"
+    return 1
+}
+launcher_alive() {
+    local stat
+    read -r stat 2>/dev/null < "/proc/$launcher_pid/stat" || return 1
+    [[ ${stat##*) } != Z* ]]
+}
+
+# eLevee must log the workload completely. Under --throttle a benign workload
+# should also leave the controller idle; that is reported, not enforced.
+validate_row() {
+    if [[ ! "$sent" =~ ^[1-9][0-9]*$ || ! "$lost" =~ ^[0-9]+$ ]]; then
+        echo "logger reported no counters; see $agoutfile" >&2
+        return 1
+    fi
+    if (( lost != 0 )); then
+        echo "$bmark_nm with $n tasks lost $lost of $sent bytes" >&2
+        return 1
+    fi
+    if (( throttling )); then
+        local triggered
+        triggered=$(grep -a "^${diag_prefix}defense_triggered " "$agoutfile" | awk '{print $2}')
+        if [[ "$triggered" != 0 ]]; then
+            echo "warning: $bmark_nm with $n tasks triggered the throttle" \
+                 "(defense_triggered=$triggered); see $agoutfile" >&2
+        fi
+    fi
+}
+
+( cd .. && make all ) || exit 1 
+
+if [[ "${outfile##*.}" != "csv" ]]; then
+    echo "outfile should have a csv suffix" && exit 1
+fi
+
+bmark_stats() {
+  elapsedt=`grep -E -a ^real $bmoutfile | awk 'NR==1 {print $2}' | awk '{print (($1 * 60) + $2)}' FS='m'`;
+  usert=`grep -a ^user $bmoutfile | awk 'NR==1 {print $2}' | awk '{print (($1 * 60) + $2)}' FS='m'`;
+  syst=`grep -a ^sys $bmoutfile | awk 'NR==1 {print $2}' | awk '{print (($1 * 60) + $2)}' FS='m'`;
+  last_bm_wall=$elapsedt
+  echo -n "$elapsedt,$usert,$syst," >> $outf
+}
+
+bmark() {
+    # echo ./$*
+    if ! ./$* >& $bmoutfile; then
+        echo "workload failed: ./$*; see $bmoutfile" >&2
+        tail -3 "$bmoutfile" >&2
+        return 1
+    fi
+    bmark_stats
+}
+
+agent_stats() {
+    # Truncates minutes field, fix if runs are really long !!!!
+    usert=`grep -a user $agoutfile | awk '{print $1}' FS='user'`;
+    syst=`grep -a user $agoutfile | awk '{print $2}' FS=' ' | awk '{print $1}' FS='system'`;
+    echo -n "$usert,$syst," >> $outf
+
+    if (( $# > 1 )); then
+        syscalls=$(grep -a ${diag_prefix}syscalls $agoutfile | awk '{print $2}' )
+        sent=$(grep -a ${diag_prefix}sent $agoutfile | awk '{print $2}' )
+        lost=$(grep -a ${diag_prefix}lost $agoutfile | awk '{print $2}' )
+        avgcallsize=$(grep -a ${diag_prefix}avgcallsize $agoutfile| awk '{print $2}')
+        avgcachesize=$(grep -a \
+                      ${diag_prefix}avgcachesize $agoutfile | awk '{print $2}' )
+        avgp=$(grep -a ${diag_prefix}avgp $agoutfile | awk '{print $2}' )
+        avgw=$(grep -a ${diag_prefix}avgw $agoutfile | awk '{print $2}' )
+        loss_pct=$(awk -v sent="$sent" -v lost="$lost" \
+            'BEGIN { printf "%.2f", sent ? 100 * lost / sent : 0 }')
+        echo -n "$syscalls,$sent,$lost,$avgcallsize,$avgcachesize,$avgp,$avgw,$loss_pct" \
+             >> $outf
+    fi
+}
+
+agent() {
+    args=(-m "$diag_prefix" -s -v2 -b "$pcpu_buf" -r "$rbuf" -w "$wakeup_int" -C
+          -fo "${extra_flags[@]}")
+    # Print every flag actually passed: -fo and --filter-invalid compile to
+    # different BPF programs, so a partial line misleads anyone debugging.
+    printf 'args:'
+    printf ' %q' "${args[@]}"
+    printf '\n'
+    # $agoutfile is reused by every case, and the readiness check below is pure
+    # builtins -- no fork -- so it beats the subshell's `>&` truncation and reads
+    # the PREVIOUS case's "Logprinter:" line. Readiness then fires at once and
+    # the workload runs while BCC is still compiling. Here that is worse than a
+    # lost row: the logger sees almost nothing, so lost==0 and
+    # defense_triggered==0 both hold, and the case passes as "benign load was
+    # never throttled" without the controller ever having observed the workload.
+    : > "$agoutfile"
+    ( cd .. && ./ecapd "${args[@]}" -- -C "$logfile" \
+        >& "$agoutfile" ) &
+    launcher_pid=$!
+    # BPF compile/load takes 13-30s, so wait until the consumer prints its
+    # first "Logprinter:" line (first record received) instead of sleeping a
+    # fixed time. Builtins only: a process executed while BCC is still
+    # attaching programs fails a tail call and is counted against the run.
+    ready=0
+    for (( t=0; t < 480; t++ )); do
+        if file_has_line "$agoutfile" '^Logprinter:'; then
+            ready=1
+            break
+        fi
+        launcher_alive || break
+        pause 0.5
+    done
+    if (( ! ready )); then
+        echo "logger not ready after 240s or exited; see $agoutfile" >&2
+        wait "$launcher_pid" 2>/dev/null || true
+        return 1
+    fi
+    # The first record can arrive during the ~2.1s pause before eauditd.py
+    # re-enables logging, so allow for that before starting the workload.
+    sleep 3
+    agent_pid=$(ps -eo pid=,args= | awk -v logfile="$logfile" \
+        '$2 == "python3" && $3 == "eauditd.py" && $NF == logfile {print $1}')
+    if [[ ! "$agent_pid" =~ ^[0-9]+$ ]]; then
+        echo "logger failed to start; see $agoutfile" >&2
+        wait "$launcher_pid" 2>/dev/null || true
+        return 1
+    fi
+    shift
+    bmark_rc=0
+    if (( $# > 1 )); then
+        bmark $* || bmark_rc=1
+    fi
+
+    wrapper=sudo
+    if (( `id -u` == 0 )); then
+        wrapper=
+    fi
+    $wrapper kill "$agent_pid" || echo "failed: $wrapper kill $agent_pid"
+    # Wait for the logger to drain and print its summary before parsing it.
+    for (( t=0; t < 360; t++ )); do
+        launcher_alive || break
+        pause 0.5
+    done
+    if launcher_alive; then
+        echo "logger did not exit within 180s; killing it" >&2
+        $wrapper kill -KILL "$agent_pid" 2>/dev/null || true
+    fi
+    wait "$launcher_pid" 2>/dev/null || true
+    (( bmark_rc == 0 )) || return 1
+    agent_stats $*
+}
+
+loop_body() {
+    # Remember where this row starts so a failed run leaves no partial line.
+    row_start=0
+    [[ "$outf" == /dev/null || ! -f "$outf" ]] || row_start=$(stat -c %s "$outf")
+    echo -n "$bmark_nm,$i,$padding,$n," >> $outf
+    echo -n "i=$i	n=$n	pad=$padding:	"
+    # Keep the total workload roughly constant, regardless of the # of cores 
+    # used: so, 1-core load iterates 12 times, while a 12-core load iterates once.
+    # Adding $n/2 to numerator meand we round rather than truncate. 
+    per_task=$(( (bmark_loops + n/2) / n )); (( per_task < 1 )) && per_task=1
+    if ! agent $padding $bmark_cmd $n $per_task; then
+        [[ "$outf" == /dev/null ]] || truncate -s "$row_start" "$outf"
+        return 1
+    fi
+    echo "" >> $outf
+    echo ""
+    echo "core=$n,bmark=${bmark_nm}(${n}X$per_task),sent=$sent,lost=$lost,loss_pct=$loss_pct"
+    [[ "$outf" == /dev/null ]] || validate_row || return 1
+    sleep "${EPROV_COOLDOWN_S:-30}" # Some time for caches to clear?
+}
+
+n=${MIN_CORES:-12}
+padding=0
+i=Warmup
+outf=/dev/null
+loop_body || exit 1
+outf=$outfile
+
+if [ ! -f "$outf" ]; then
+    echo "bmark,trial,padding,cores,bm_wall,bm_usr,bm_sys,ag_usr,ag_sys,sc,sent,lost,scsize,cachesize,p,w,loss_pct" > $outf
+fi
+
+# MIN_CORES/MAX_CORES env vars override the core sweep range (default 12..core_ct).
+max_cores=${MAX_CORES:-$core_ct}
+# A failed row leaves no partial line; the sweep continues and the run then
+# exits non-zero so a hole in the sweep is never mistaken for a result.
+failed_rows=0
+for (( i=0; i < $iterations; i++ )); do
+    for (( n=${MIN_CORES:-12}; n <= max_cores; n+=n )); do
+        for (( padding=0; padding <= max_padding; padding+=32 )); do
+            loop_body || failed_rows=$(( failed_rows + 1 ))
+        done
+    done
+    if (( n > max_cores && n < 2*max_cores )); then # handle cases where max_cores isn't 2^k
+        n=$max_cores
+        for (( padding=0; padding <= max_padding; padding+=32 )); do
+            loop_body || failed_rows=$(( failed_rows + 1 ))
+        done
+    fi
+done
+if (( failed_rows )); then
+    echo "$failed_rows row(s) of $bmark_nm failed; see the messages above" >&2
+    exit 1
+fi

@@ -10,6 +10,7 @@
       <a href="#prerequisites-and-installation">Prerequisites and Installation</a>
     </li>
     <li><a href="#usage">Usage</a></li>
+    <li><a href="#defenses-against-audit-log-flooding">Defenses against audit-log flooding</a></li>
     <li><a href="#behind-the-scene">Behind the scene</a></li>
     <li><a href="#publication">Publication</a></li>
     <li><a href="#copyright">Copyright</a></li>
@@ -52,6 +53,23 @@ There are three top-level programs:
   * **eaudit** — offline parser that reads captured log files and produces human-readable output.
 
 Being based on **eBPF**, **ecapd** and **eauditd** require root privilege to run. All programs support a **-h** option that prints a help message documenting the command-line options.
+
+## Defenses against audit-log flooding
+
+Two optional defenses protect collection when a process floods the audit
+stream. They are off unless requested:
+
+  * **`--filter-invalid`** — a system call that failed without changing
+    anything adds no provenance edge, so its record is not logged.
+  * **`--throttle`** — adaptive CPU throttling of processes and cgroups whose
+    byte rate exceeds a calibrated threshold, which leaves benign load alone.
+    Needs a host-measured profile at `/etc/eprov-ring-v4.calibration`;
+    `--throttle-observe` reports producers without acting on them.
+
+`./install.sh --calibrate` provisions the host and measures that profile (about
+30 minutes). `./run_sample` then runs one bounded case from every experiment
+family, and `./run_all` the full matrices. `eval/THROTTLING.md` describes the
+controller, and `eval/README.md` lists the suites.
 
 ## Behind the scene
 

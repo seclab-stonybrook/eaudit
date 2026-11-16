@@ -480,6 +480,14 @@ static inline char*
 copy2strbuf(const char* src, int len, char term) {
    char *rv = strbuf_next;
    assert_abort(rem_spc_strbuf() > len);
+   if (len <= 0) {
+      // The logger stores an empty string when it could not read one, e.g.
+      // an execve argument still paged out. Terminate it here: stepping back
+      // one byte below would leave it unterminated, sharing its bytes with
+      // the next string (or reading before strbuf if it is the first).
+      *strbuf_next++ = term;
+      return rv;
+   }
    memcpy(strbuf_next, src, len);
    strbuf_next += len-1;
    if (*strbuf_next != term) {

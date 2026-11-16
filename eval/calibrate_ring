@@ -1,0 +1,782 @@
+#!/usr/bin/env python3
+"""Calibrate byte-rate thresholds and ring-drain capacity."""
+import argparse
+import collections
+import json
+import math
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+from byte_calibration import profile, serialize
+from calibration_resources import cpu_resources, probe_concurrencies
+
+RING = re.compile(r'RING .*used=(\d+)/(\d+).*serialized-drain=([0-9.]+)')
+RING_SAMPLE = re.compile(r'RING t=(\d+)ms used=(\d+)/(\d+)(?: \S+)? produce=(\d+) drain=(\d+) '
+                         r'fill=-?\d+ B/s serialized-drain=(\d+)')
+RING_PEAK = re.compile(r'Throttle ring peak:\s+(\d+)/(\d+) bytes')
+PROCESS = re.compile(r'BYTE_PROCESS t=(\d+) dt=(\d+) epoch=(\d+) pid=(\d+) start=(\d+) cg=(\d+) bytes=(\d+) rate=([0-9.]+) cpu_ns=(\d+)')
+SUMMARY = re.compile(r'^two_level:(\S+) (\S+)$', re.M)
+
+ACCOUNTING_OCCUPANCY_PERCENT = 20
+PRESSURE_OCCUPANCY_PERCENT = 30
+BENIGN_HEADROOM_FACTOR = 2
+# Drain samples are 100 ms buckets: one observation window in observe mode,
+# 25 control windows in enforce mode.
+BUCKET_MS = 100
+# An open-loop bucket is part of the attack once production reaches this
+# fraction of the run's peak; a held (enforced) attack still produces at least
+# HELD_FRACTION of it, which separates it from the drain after the workload.
+ACTIVE_FRACTION = .10
+HELD_FRACTION = .02
+# A benign group can always keep its busiest process busy on one CPU, so its
+# wall-clock envelope B_MAX* is at least that process's per-CPU rate B_MAX.
+# Where the benign suite does not fill one CPU (1 core + SMT), the measured
+# aggregate falls below B_MAX and would fail B_MAX < B_MAX*; it is raised to
+# this multiple of B_MAX instead.
+ONE_CPU_WALL_FLOOR = 1.01
+
+
+def calibrated_drain(log):
+    samples, capacities = [], set()
+    for match in RING.finditer(log.read_text(errors='replace')):
+        used, capacity, drain = int(match[1]), int(match[2]), float(match[3])
+        capacities.add(capacity)
+        if capacity and capacity * .10 <= used <= capacity * .90:
+            samples.append(drain)
+    if len(samples) < 10 or len(capacities) != 1:
+        raise RuntimeError('drain pass needs 10 serialized-drain samples at 10%-90% occupancy')
+    samples.sort()
+    p10 = samples[max(0, math.ceil(len(samples) * .10) - 1)]
+    return math.floor(p10 * .90), capacities.pop(), len(samples), p10
+
+
+def ring_buckets(log, bucket_ms=BUCKET_MS):
+    """RING telemetry averaged per bucket: (t_ms, occupancy, produce, drain, serialized)."""
+    sums = {}
+    for match in RING_SAMPLE.finditer(log.read_text(errors='replace')):
+        now, used, capacity, produce, drain, serialized = map(int, match.groups())
+        if not capacity:
+            continue
+        row = sums.setdefault(now // bucket_ms, [0, 0., 0, 0, 0])
+        row[0] += 1
+        row[1] += used / capacity
+        row[2] += produce
+        row[3] += drain
+        row[4] += serialized
+    return [(key * bucket_ms, occupancy / n, produce / n, drain / n, serialized / n)
+            for key, (n, occupancy, produce, drain, serialized) in sorted(sums.items())]
+
+
+def delivered_drain(log):
+    """Serialized bytes/s the consumer delivered while an open-loop attack ran.
+
+    A bucket counts while the attack produces or the ring holds a backlog, and
+    only up to 90% occupancy: above that producers are refused and the sample
+    is censored. Backlogged buckets measure capacity at that load; near-empty
+    ones measure everything produced, a lower bound on it. The lower quartile
+    ignores momentary consumer stalls, which a 10th percentile of backlogged
+    samples alone turned into the capacity estimate.
+    """
+    buckets = ring_buckets(log)
+    peak = max((bucket[2] for bucket in buckets), default=0)
+    samples = [bucket[4] for bucket in buckets if bucket[1] <= .90 and
+               (bucket[1] >= .10 or (peak and bucket[2] >= ACTIVE_FRACTION * peak))]
+    if len(samples) < 10:
+        raise RuntimeError('attack pass needs 10 active ring samples at or below 90% occupancy')
+    return math.floor(lower_quartile(samples)), len(samples)
+
+
+def defended_drain(log):
+    """Consumer capacity while the controller holds an attack (closed loop).
+
+    Uses buckets where the attack still produces, the ring holds a 10%-90%
+    backlog and that backlog shrinks: the consumer is the bottleneck under the
+    contention an enforced attack leaves. Returns None for the rate when the
+    controller never had to hold the attack.
+    """
+    buckets = ring_buckets(log)
+    peak = max((bucket[2] for bucket in buckets), default=0)
+    samples = [bucket[4] for bucket in buckets if .10 <= bucket[1] <= .90 and
+               bucket[3] > bucket[2] and peak and bucket[2] >= HELD_FRACTION * peak]
+    if len(samples) < 10:
+        return None, len(samples)
+    return math.floor(lower_quartile(samples)), len(samples)
+
+
+def sustained_production(log, horizon_ns=1_000_000_000):
+    """Sustained per-process CPU and aggregate wall-clock maxima of one log.
+
+    cpu_maximum is the bytes per CPU-second of the busiest process over a
+    sustained window, wall_maximum the bytes per wall-second of all processes,
+    cpu_peak the single-sample per-CPU peak and count the number of sustained
+    windows. source names the process behind cpu_maximum (pid, cgroup inode,
+    CPU share); workload_cgroup is the cgroup that logged most bytes, the
+    workload's unit under run_throttle_case. Every process the logger sees
+    counts, background daemons included: the controller rates them too.
+    """
+    cpu_windows = collections.defaultdict(collections.deque)
+    wall_samples = collections.defaultdict(lambda: [0, 0])
+    cgroup_bytes = collections.Counter()
+    cpu_maximum, cpu_peak, count = 0., 0., 0
+    source = None
+    for m in PROCESS.finditer(log.read_text(errors='replace')):
+        now, dt, epoch, pid, start, cgroup, size = map(int, m.groups()[:7])
+        cpu = int(m.group(9))
+        if dt <= 0 or cpu < 0 or size < 0:
+            continue
+        cgroup_bytes[cgroup] += size
+        if cpu:
+            cpu_peak = max(cpu_peak, size * 1e9 / cpu)
+        window = cpu_windows[(epoch, pid, start)]
+        if window and now - dt != window[-1][0]:
+            window.clear()
+        window.append((now, dt, size, cpu))
+        while len(window) > 1 and now - window[1][0] + window[1][1] >= horizon_ns:
+            window.popleft()
+        elapsed = sum(item[1] for item in window)
+        cpu_total = sum(item[3] for item in window)
+        if elapsed >= horizon_ns and cpu_total:
+            rate = sum(item[2] for item in window) * 1e9 / cpu_total
+            if rate > cpu_maximum:
+                cpu_maximum = rate
+                source = dict(pid=pid, cgroup=cgroup, cpu_share=cpu_total / elapsed)
+            count += 1
+        wall_samples[(epoch, now, dt)][0] += size
+        wall_samples[(epoch, now, dt)][1] = dt
+    wall_windows = collections.defaultdict(collections.deque)
+    wall_maximum = 0.
+    for (epoch, now, dt), (size, _) in sorted(wall_samples.items()):
+        window = wall_windows[epoch]
+        if window and now - dt != window[-1][0]:
+            window.clear()
+        window.append((now, dt, size))
+        while len(window) > 1 and now - window[1][0] + window[1][1] >= horizon_ns:
+            window.popleft()
+        elapsed = sum(item[1] for item in window)
+        if elapsed >= horizon_ns:
+            wall_maximum = max(wall_maximum,
+                               sum(item[2] for item in window) * 1e9 / elapsed)
+    if not count or cpu_maximum <= 0 or wall_maximum <= 0:
+        raise RuntimeError('benign pass has no positive complete sustained BYTE_PROCESS window')
+    return dict(cpu_maximum=cpu_maximum, wall_maximum=wall_maximum, cpu_peak=cpu_peak,
+                count=count, source=source, workload_cgroup=cgroup_bytes.most_common(1)[0][0])
+
+
+def production_rates(production):
+    """(per-CPU maximum, wall maximum, per-CPU peak, sustained windows)."""
+    return (production['cpu_maximum'], production['wall_maximum'],
+            production['cpu_peak'], production['count'])
+
+
+def calibrated_production(log, horizon_ns=1_000_000_000):
+    return production_rates(sustained_production(log, horizon_ns))
+
+
+def install_config(path, values):
+    """Atomic local write; run as root when installing the active daemon profile."""
+    path = Path(path)
+    text = serialize(values)
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False, encoding='ascii') as out:
+        temporary = Path(out.name)
+        out.write(text)
+    try:
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def occupancy(log):
+    """Peak ring occupancy, in-band sample count and capacities seen in a log.
+
+    calibrated_drain() accepts a serialized-drain sample only while the ring is
+    10%-90% full: below that the consumer runs dry and the sample measures
+    arrival rate rather than capacity, above it the producer is being refused
+    and the byte accounting is censored. This reports where a case actually sat
+    so a failure can say which way to move.
+    """
+    peak, in_band, capacities = 0., 0, set()
+    for match in RING.finditer(log.read_text(errors='replace')):
+        used, capacity = int(match[1]), int(match[2])
+        if not capacity:
+            continue
+        capacities.add(capacity)
+        fraction = used / capacity
+        peak = max(peak, fraction)
+        if .10 <= fraction <= .90:
+            in_band += 1
+    return peak, in_band, capacities
+
+
+def peak_occupancy(log):
+    """Reported peak occupancy, falling back to sampled RING telemetry."""
+    text = log.read_text(errors='replace')
+    peaks = [int(match[1]) / int(match[2]) for match in RING_PEAK.finditer(text)
+             if int(match[2])]
+    if peaks:
+        return max(peaks)
+    return occupancy(log)[0]
+
+
+def case_seconds(results, name):
+    """Wall-clock duration of a case, from the `time` output run_throttle_case saves."""
+    path = results / (name + '.benchmark')
+    try:
+        text = path.read_text(errors='replace')
+    except OSError:
+        return None
+    match = re.search(r'^real\s+(\d+)m([0-9.]+)s', text, re.M)
+    return int(match[1]) * 60 + float(match[2]) if match else None
+
+
+def effective_cpu_count():
+    return cpu_resources()['full_concurrency']
+
+
+def median_profile(samples):
+    """Median each rate across repetitions of one benign workload."""
+    return tuple(statistics.median(values) for values in zip(*samples))
+
+
+def benign_envelope(by_workload):
+    """B_MAX, B_MAX* (floored at one busy CPU) and the measured B_MAX*."""
+    bmax = max(v[0] for v in by_workload)
+    measured = max(v[1] for v in by_workload)
+    return bmax, max(measured, ONE_CPU_WALL_FLOOR * bmax), measured
+
+
+def default_benign_suite():
+    """Deployment benign envelope, with roughly ten seconds per workload."""
+    return [
+        ('postmark-8', [str(REPO / 'eval/elevee/run_pm'), 'pm-config.sm', '8', '1']),
+        ('postmark-12', [str(REPO / 'eval/elevee/run_pm'), 'pm-config.sm', '12', '1']),
+        ('httperf-8', [str(REPO / 'eval/elevee/run_httperf'), '8', '63']),
+        ('httperf-12', [str(REPO / 'eval/elevee/run_httperf'), '12', '42']),
+    ]
+
+
+def run_case(results, name, ring_mib, command):
+    env = os.environ.copy()
+    env.update(EPROV_RESULT_DIR=str(results), EPROV_POST_WORKLOAD_S='2',
+               EPROV_THROTTLE_MODE='observe', EPROV_DEBUG_RING='1',
+               EPROV_DEBUG_TASK_WINDOWS='1', EPROV_THROTTLE_WINDOW_US='100000')
+    subprocess.run([str(REPO / 'eval/run_throttle_case'), name, str(ring_mib), *command],
+                   cwd=REPO, env=env, check=True)
+    # The serialized audit stream is needed while measuring consumer capacity,
+    # but not afterward: all calibration inputs are in the daemon telemetry.
+    # Keeping eight multi-hundred-MiB event files made the "small" setup leave
+    # gigabytes of opaque data in results/.
+    (results / (name + '.events')).unlink(missing_ok=True)
+    return results / (name + '.daemon')
+
+
+def run_enforced_case(results, name, ring_mib, command, calibration):
+    """One attack case with the controller enforcing `calibration`."""
+    env = os.environ.copy()
+    env.pop('EPROV_DEBUG_TASK_WINDOWS', None)
+    env.update(EPROV_RESULT_DIR=str(results), EPROV_POST_WORKLOAD_S='2',
+               EPROV_THROTTLE_MODE='enforce', EPROV_RING_CALIBRATION=str(calibration),
+               EPROV_DEBUG_RING='1',
+               EPROV_THROTTLE_WINDOW_US=os.environ.get('EPROV_THROTTLE_WINDOW_US', '4000'))
+    subprocess.run([str(REPO / 'eval/run_throttle_case'), name, str(ring_mib), *command],
+                   cwd=REPO, env=env, check=True)
+    (results / (name + '.events')).unlink(missing_ok=True)
+    return results / (name + '.daemon')
+
+
+def install_candidate(path, values):
+    """Root-owned copy: enforce mode refuses a user-writable profile."""
+    staging = path.with_name(path.name + '.staging')
+    staging.write_text(serialize(values), encoding='ascii')
+    try:
+        subprocess.run(['sudo', '-n', 'install', '-o', 'root', '-g', 'root', '-m', '0644',
+                        str(staging), str(path)], check=True)
+    finally:
+        staging.unlink(missing_ok=True)
+    return path
+
+
+def summary_fields(log):
+    return dict(SUMMARY.findall(log.read_text(errors='replace')))
+
+
+class Evidence:
+    def __init__(self, directory, args):
+        self.directory = directory
+        self.data = dict(status='running', resources=cpu_resources(),
+                         settings={key: str(value) if isinstance(value, Path) else value
+                                   for key, value in vars(args).items()
+                                   if key not in ('benign_log', 'drain_log')},
+                         cases=[])
+        self.save()
+
+    def save(self):
+        temporary = self.directory / 'summary.json.tmp'
+        temporary.write_text(json.dumps(self.data, indent=2) + '\n')
+        temporary.replace(self.directory / 'summary.json')
+
+    def record(self, path, kind, tasks=None, loops=None, horizon_ns=1_000_000_000):
+        row = dict(log=str(path), kind=kind, tasks=tasks, loops=loops,
+                   seconds=case_seconds(path.parent, path.stem),
+                   peak=peak_occupancy(path), in_band=occupancy(path)[1])
+        longest, over = telemetry_gaps(path)
+        row['telemetry_gaps'] = dict(longest_ms=longest, over_1s=over)
+        if over:
+            print(f'Note: {path.name}: {over} telemetry gap(s) over 1 s, longest {longest} ms; '
+                  'the host delayed the sampler, rates are averaged over the gap', file=sys.stderr)
+        try:
+            validate_telemetry(path, row['seconds'])
+        except RuntimeError as error:
+            row['telemetry_error'] = str(error)
+        for label, function in (('drain', calibrated_drain), ('delivered', delivered_drain)):
+            try:
+                row[label] = function(path)
+            except RuntimeError as error:
+                row[label + '_error'] = str(error)
+        try:
+            production = sustained_production(path, horizon_ns)
+        except RuntimeError as error:
+            row['production_error'] = str(error)
+        else:
+            row['production'] = production_rates(production)
+            row['production_source'] = dict(production['source'],
+                                            workload_cgroup=production['workload_cgroup'])
+        self.data['cases'].append(row)
+        self.save()
+        return row
+
+
+# A saturated host delays the sampler: 1 core + SMT under 12 Postmark tasks
+# shows gaps of about a second. Rates are averaged over a gap and sustained
+# windows stay contiguous, so such gaps are recorded rather than fatal; a gap
+# of STALL_GAP_MS means the daemon stopped sampling.
+GAP_NOTE_MS = 1000
+STALL_GAP_MS = 5000
+
+
+def ring_times(path):
+    return [int(value) for value in re.findall(r'RING t=(\d+)ms', path.read_text(errors='replace'))]
+
+
+def telemetry_gaps(path):
+    """Longest gap between RING samples (ms) and the number of gaps over GAP_NOTE_MS."""
+    times = ring_times(path)
+    gaps = [right - left for left, right in zip(times, times[1:])]
+    return max(gaps, default=0), sum(gap > GAP_NOTE_MS for gap in gaps)
+
+
+def validate_telemetry(path, workload_seconds=None):
+    times = ring_times(path)
+    if len(times) < 10:
+        raise RuntimeError('fewer than ten ring telemetry samples')
+    gaps = [right - left for left, right in zip(times, times[1:])]
+    if any(gap <= 0 for gap in gaps):
+        raise RuntimeError('ring telemetry went backwards')
+    if max(gaps) > STALL_GAP_MS:
+        raise RuntimeError(f'ring telemetry stalled for {max(gaps)} ms (limit {STALL_GAP_MS} ms)')
+    if workload_seconds is not None and (times[-1] - times[0]) / 1000 < workload_seconds - .5:
+        raise RuntimeError('ring telemetry does not cover the workload duration; consumer may have starved telemetry')
+
+
+def lower_quartile(values):
+    values = sorted(values)
+    return values[max(0, math.ceil(len(values) * .25) - 1)]
+
+
+def conservative_capacity(groups):
+    """A high-capacity load level must not hide a slower overloaded level."""
+    return min(lower_quartile(values) for values in groups.values())
+
+
+def collect_attacks(args, evidence):
+    results = evidence.directory
+    resources = evidence.data['resources']
+    full = resources['full_concurrency']
+    levels = probe_concurrencies(resources)
+    if args.tasks:
+        levels = sorted(set(map(int, args.tasks.split(','))) | {full})
+    if any(tasks < 1 for tasks in levels):
+        raise ValueError('tasks must be positive')
+    evidence.data['required_concurrencies'] = levels.copy()
+    evidence.save()
+    print(f'CPU resources: {resources["physical_cores"]} physical cores, '
+          f'{resources["logical_cpus"]} allowed logical CPUs, '
+          f'{resources["cpu_capacity"]:g} effective CPU capacity', file=sys.stderr)
+    print('Unrestricted scheduling; attack ramp: ' + ','.join(map(str, levels)), file=sys.stderr)
+    attack_logs, groups, loop_counts = [], {}, {}
+    loops = args.loops
+    serial = 0
+    retries = 0
+
+    def run(tasks, count, label):
+        nonlocal serial
+        name = f'drain-{label}-{serial}-{tasks}'
+        serial += 1
+        path = run_case(results, name, args.ring_mib,
+                        [str(REPO / 'eval/run_mprotect'), str(tasks), str(count), 'ok'])
+        row = evidence.record(path, 'attack', tasks, count, args.sustained_ms * 1000000)
+        attack_logs.append(path)
+        return path, row
+
+    if args.min_case_seconds > 0:
+        _, pilot = run(levels[0], loops, 'pilot')
+        if pilot['seconds'] and pilot['seconds'] > 0:
+            loops = min(args.max_loops, max(loops, math.ceil(
+                loops * args.min_case_seconds / pilot['seconds'])))
+            print(f'Sizing pilot: loops -> {loops}', file=sys.stderr)
+
+    def measure(tasks, repetition):
+        nonlocal retries
+        count = loop_counts.get(tasks, loops)
+        while True:
+            path, row = run(tasks, count, f'rep{repetition}')
+            seconds = row['seconds']
+            short = args.min_case_seconds > 0 and (seconds is None or seconds < .9 * args.min_case_seconds)
+            # Every level is usable now: one that never backs up the ring still
+            # shows what the consumer delivered at that load.
+            usable = 'delivered' in row and 'production' in row and 'telemetry_error' not in row
+            print(f'probe tasks={tasks} loops={count} peak={row["peak"] * 100:.1f}% '
+                  f'in_band={row["in_band"]} usable={usable}', file=sys.stderr)
+            if not short and usable:
+                loop_counts[tasks] = count
+                return path, row
+            if count >= args.max_loops or retries >= args.max_search_steps:
+                reason = (row.get('telemetry_error') or row.get('production_error') or
+                          row.get('delivered_error'))
+                raise RuntimeError(f'insufficient evidence at {tasks} tasks: {reason or "workload too short"}; '
+                                   'cannot omit this load level from calibration')
+            retries += 1
+            scale = max(2., args.min_case_seconds / seconds) if seconds else 2.
+            count = min(args.max_loops, math.ceil(count * scale))
+
+    backed_up = False
+    for tasks in levels:
+        path, row = measure(tasks, 0)
+        groups[tasks] = [path]
+        backed_up |= row['peak'] >= .10
+    # If even the full effective concurrency never backs up the ring, try
+    # bounded oversubscription so the enforced probe has an attack to hold.
+    for tasks in (2 * full, 4 * full):
+        if backed_up:
+            break
+        if tasks not in levels:
+            path, row = measure(tasks, 0)
+            groups[tasks] = [path]
+            backed_up = row['peak'] >= .10
+    evidence.data['attack_backed_up_ring'] = backed_up
+    # Interleave repetitions and reverse their order to expose time/thermal
+    # drift rather than spending every repetition of a level in one block.
+    for repetition in range(1, args.drain_repetitions):
+        for tasks in sorted(groups, reverse=bool(repetition % 2)):
+            path, _ = measure(tasks, repetition)
+            groups[tasks].append(path)
+    return attack_logs, groups
+
+
+def save_rates(evidence, bmax, bmax_star, cwall, amax, source):
+    evidence.data['rates'] = dict(B_MAX=bmax, B_MAX_wall=bmax_star, C=cwall, A_MAX=amax)
+    evidence.data['consumer_drain_source'] = source
+    evidence.save()
+
+
+def enforced_loops(rows, tasks, seconds, consumer_wall, adversarial_wall, maximum):
+    """Per-task loops for an enforced attack lasting about `seconds`.
+
+    Scales the unthrottled loop rate of the open-loop cases by the share of
+    A_MAX that a held attack gets through: a sawtooth averaging about 60% of C.
+    """
+    rates = [row['tasks'] * row['loops'] / row['seconds'] for row in rows
+             if row.get('seconds') and row.get('tasks') and row.get('loops')]
+    if not rates:
+        raise RuntimeError('no timed attack case to size the enforced probe')
+    held = max(rates) * min(1., .6 * consumer_wall / adversarial_wall)
+    return max(1000, min(maximum, math.ceil(held * seconds / tasks)))
+
+
+def enforced_check(args, evidence, label, values, tasks, loops):
+    """Attack with the controller enforcing `values`; record whether it held."""
+    results = evidence.directory
+    candidate = install_candidate(results / f'{label}.calibration', values)
+    path = run_enforced_case(results, label, args.ring_mib,
+                             [str(REPO / 'eval/run_mprotect'), str(tasks), str(loops), 'ok'],
+                             candidate)
+    fields = summary_fields(path)
+    if 'defense_ring_failures' not in fields:
+        raise RuntimeError(f'{path}: enforced case reported no defense telemetry')
+    held, samples = defended_drain(path)
+    row = dict(log=str(path), kind='enforced', label=label, tasks=tasks, loops=loops,
+               seconds=case_seconds(results, label),
+               consumer_drain=values['consumer_drain_bytes_per_wall_sec'],
+               defended_drain=held, defended_samples=samples, peak=peak_occupancy(path),
+               status=fields.get('defense_status'),
+               ring_failures=int(fields['defense_ring_failures']))
+    row['safe'] = row['ring_failures'] == 0 and row['peak'] < .90
+    evidence.data['cases'].append(row)
+    evidence.save()
+    print(f'enforced {label}: tasks={tasks} C={row["consumer_drain"]:.0f} '
+          f'status={row["status"]} peak={row["peak"] * 100:.1f}% '
+          f'ring_failures={row["ring_failures"]} held_drain={held} ({samples} samples)',
+          file=sys.stderr)
+    return row
+
+
+def closed_loop_capacity(args, evidence, bmax, bmax_star, amax, groups, delivered):
+    """C where the defense operates: the drain while the controller holds an attack.
+
+    Unthrottled on every CPU, an attack can slow the consumer far below what
+    it sustains once the controller caps the attacker (4C/8T laptop: about 10
+    vs 40 MB/s), and only the latter has to exceed what a held attack and
+    benign load produce. Probe with a provisional profile, take the drain while
+    the held attack lets the backlog shrink, then validate the result on an
+    oversubscribed attack, lowering C until the controller holds the ring.
+    """
+    full = evidence.data['resources']['full_concurrency']
+    top = max(groups)
+    rows = [row for row in evidence.data['cases']
+            if row.get('kind') == 'attack' and row.get('tasks') == top]
+    open_wall = math.floor(.90 * max(lower_quartile(v) for v in delivered.values()))
+    if bmax_star < open_wall < amax:
+        provisional = open_wall
+    elif bmax_star < amax:
+        provisional = math.floor(math.sqrt(bmax_star * amax))
+    else:
+        raise RuntimeError(f'attack production {amax:.0f} B/s never exceeded the benign '
+                           f'aggregate {bmax_star:.0f} B/s; use a hotter --tasks ramp')
+    estimates = evidence.data['drain_estimates'] = dict(open_loop=open_wall, provisional=provisional)
+    probe = enforced_check(
+        args, evidence, 'enforce-probe',
+        profile(bmax, bmax_star, provisional, amax, args.ring_buffer_seconds), top,
+        enforced_loops(rows, top, args.enforce_seconds, provisional, amax, args.max_loops))
+    if probe['defended_drain']:
+        cwall, source = math.floor(.90 * probe['defended_drain']), 'enforced drain'
+    else:
+        cwall, source = provisional, 'open-loop delivered drain (no attack needed holding)'
+    if cwall >= amax:
+        cwall, source = math.floor(.90 * amax), source + ', capped below A_MAX'
+    tasks = max(top, 4 * full)
+    for attempt in range(args.validation_attempts):
+        estimates[f'validation_{attempt}'] = cwall
+        save_rates(evidence, bmax, bmax_star, cwall, amax, source)
+        if bmax_star >= cwall:
+            raise RuntimeError(f'capacity mismatch: benign aggregate {bmax_star:.0f} B/s >= '
+                               f'drain {cwall:.0f} B/s sustained with the attack held')
+        values = profile(bmax, bmax_star, cwall, amax, args.ring_buffer_seconds)
+        check = enforced_check(
+            args, evidence, f'enforce-validate-{attempt}', values, tasks,
+            enforced_loops(rows, tasks, args.enforce_seconds, cwall, amax, args.max_loops))
+        revised = math.floor(.90 * check['defended_drain']) if check['defended_drain'] else None
+        if check['safe'] and (revised is None or revised >= .80 * cwall):
+            return cwall, source, values
+        # The ring was not held (loss or >= 90% full), or held at a clearly
+        # lower drain than the probe measured: lower C and validate again.
+        cwall = min(revised or cwall, cwall if check['safe'] else cwall * 7 // 10)
+        source = 'enforced drain, lowered by validation'
+    raise RuntimeError(f'enforced validation did not hold an attack of {tasks} tasks within '
+                       f'{args.validation_attempts} attempts; see summary.json')
+
+
+def calibrate(args, evidence):
+    results = evidence.directory
+    horizon = args.sustained_ms * 1000000
+    benign_groups = [[path] for path in args.benign_log]
+    commands = []
+    for i, value in enumerate(args.benign_command):
+        command = json.loads(value)
+        if not isinstance(command, list) or not command or not all(isinstance(v, str) for v in command):
+            raise ValueError('benign-command must be a nonempty JSON array of strings')
+        commands.append((f'custom-{i}', command))
+    if not benign_groups and not commands:
+        commands = default_benign_suite()
+    evidence.data['benign_commands'] = commands
+    for path in args.benign_log:
+        row = evidence.record(path, 'benign', horizon_ns=horizon)
+        if 'telemetry_error' in row:
+            raise RuntimeError(f'{path}: {row["telemetry_error"]}')
+    live_groups = {label: [] for label, _ in commands}
+    for repetition in range(args.benign_repetitions):
+        ordered = commands if repetition % 2 == 0 else list(reversed(commands))
+        for label, command in ordered:
+            path = run_case(results, f'benign-{label}-{repetition}', args.ring_mib, command)
+            row = evidence.record(path, 'benign', horizon_ns=horizon)
+            if 'telemetry_error' in row or 'production_error' in row:
+                raise RuntimeError(f'{path}: ' + row.get('telemetry_error', row.get('production_error', '')))
+            live_groups[label].append(path)
+    benign_groups.extend(live_groups.values())
+    benign_logs = [path for group in benign_groups for path in group]
+    production = {path: sustained_production(path, horizon) for path in benign_logs}
+    benign = [production_rates(production[path]) for path in benign_logs]
+    by_workload = [median_profile([production_rates(production[path]) for path in group])
+                   for group in benign_groups]
+    bmax, bmax_star, measured_wall = benign_envelope(by_workload)
+    benign_peak = max(peak_occupancy(path) for path in benign_logs)
+    # The process behind the highest per-CPU rate of any benign case: shows
+    # whether the envelope was set by the workload or by a background daemon.
+    busiest_log = max(benign_logs, key=lambda path: production[path]['cpu_maximum'])
+    busiest = production[busiest_log]
+    evidence.data['benign'] = dict(cpu_rate=bmax, wall_rate=bmax_star,
+                                   measured_wall_rate=measured_wall, peak=benign_peak,
+                                   cpu_rate_source=dict(busiest['source'], log=str(busiest_log),
+                                                        rate=busiest['cpu_maximum'],
+                                                        workload_cgroup=busiest['workload_cgroup']))
+    evidence.save()
+    if busiest['source']['cgroup'] != busiest['workload_cgroup']:
+        print(f'Note: the highest benign per-CPU rate ({busiest["cpu_maximum"]:.0f} B/CPU-s in '
+              f'{busiest_log.name}) comes from pid {busiest["source"]["pid"]} outside the workload '
+              f'cgroup, using {busiest["source"]["cpu_share"]:.1%} of one CPU; background '
+              'processes count toward the benign envelope', file=sys.stderr)
+    if bmax_star > measured_wall:
+        print(f'Benign suite stayed below one busy CPU: aggregate {measured_wall:.0f} B/s < '
+              f'B_MAX {bmax:.0f} B/CPU-s; B_MAX* raised to {bmax_star:.0f} B/s', file=sys.stderr)
+    if benign_peak * 100 >= ACCOUNTING_OCCUPANCY_PERCENT / BENIGN_HEADROOM_FACTOR:
+        raise RuntimeError(f'benign ring peak {benign_peak * 100:.3f}% violates the required '
+                           '10% headroom limit; requested benign workload is unsupported')
+
+    if args.drain_log:
+        attack_logs = args.drain_log
+        # Without concurrency labels, pooling supplied logs could hide a slow
+        # full-load run among many faster low-load runs. Use their minimum.
+        groups = {str(path): [path] for path in args.drain_log}
+        for path in attack_logs:
+            row = evidence.record(path, 'supplied-attack', horizon_ns=horizon)
+            if 'telemetry_error' in row or 'delivered_error' in row or 'production_error' in row:
+                raise RuntimeError(f'{path}: supplied drain evidence is incomplete; see summary.json')
+        evidence.data['coverage_note'] = 'Supplied logs: caller is responsible for concurrency coverage and repetitions.'
+    else:
+        attack_logs, groups = collect_attacks(args, evidence)
+    delivered = {str(tasks): [delivered_drain(path)[0] for path in paths]
+                 for tasks, paths in groups.items()}
+    capacities = {capacity for paths in groups.values() for path in paths
+                  for capacity in occupancy(path)[2]}
+    if len(capacities) != 1:
+        raise RuntimeError('drain measurements used different ring capacities')
+    # The old estimate (backlogged samples of an unthrottled attack, minimum
+    # over levels) is kept as evidence of how far the overload drain falls.
+    overload = {}
+    for tasks, paths in groups.items():
+        try:
+            overload[str(tasks)] = [calibrated_drain(path)[0] for path in paths]
+        except RuntimeError:
+            pass
+    evidence.data['overload_drain_by_concurrency'] = overload
+    evidence.data['delivered_drain_by_concurrency'] = delivered
+    attacks = []
+    for path in attack_logs:
+        try:
+            validate_telemetry(path, case_seconds(path.parent, path.stem))
+            attacks.append(calibrated_production(path, horizon))
+        except RuntimeError:
+            continue  # Short sizing pilots are recorded but need not have a full window.
+    if not attacks:
+        raise RuntimeError('no attack case has a complete sustained production window')
+    amax = max(value[1] for value in attacks)
+    if bmax >= bmax_star:
+        raise RuntimeError('benign per-CPU rate exceeds aggregate rate; check workload parallelism and '
+                           'CPU-time accounting noise in summary.json before retrying')
+    if args.drain_log or args.open_loop:
+        # Unlabelled logs carry no load level, so keep their most conservative
+        # one; a live --open-loop run uses the best level, as below.
+        level = min if args.drain_log else max
+        cwall = math.floor(.90 * level(lower_quartile(v) for v in delivered.values()))
+        source = 'supplied logs (minimum)' if args.drain_log else 'open-loop delivered drain'
+        save_rates(evidence, bmax, bmax_star, cwall, amax, source)
+        if bmax_star >= cwall:
+            raise RuntimeError(f'capacity mismatch under unrestricted scheduling: benign aggregate '
+                               f'{bmax_star:.0f} B/s >= conservative drain {cwall:.0f} B/s. '
+                               'The requested benign workload does not fit the measured capacity.')
+        if cwall >= amax:
+            raise RuntimeError('attack production did not exceed drain; use a hotter --tasks ramp')
+        values = profile(bmax, bmax_star, cwall, amax, args.ring_buffer_seconds)
+    else:
+        cwall, source, values = closed_loop_capacity(args, evidence, bmax, bmax_star, amax,
+                                                     groups, delivered)
+    save_rates(evidence, bmax, bmax_star, cwall, amax, source)
+    print(f'B_MAX={bmax:.0f} bytes/CPU-s, B_MAX*={bmax_star:.0f} bytes/s, '
+          f'C={cwall:.0f} bytes/s, A_MAX={amax:.0f} bytes/s', flush=True)
+    print(f'C source: {source}; unthrottled overload drain by level: {overload}', file=sys.stderr)
+    if max(value[2] for value in benign) > values['process_threshold_bytes_per_cpu_sec']:
+        print('Benign short-window rates exceed T; mixed-workload isolation requires validation.', file=sys.stderr)
+    install_config(args.output, values)
+    print(serialize(values), end='')
+    print(f'Installed {args.output}; thresholds require deployment validation, including benign group totals.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--benign-log', type=Path, action='append', default=[])
+    parser.add_argument('--drain-log', type=Path, action='append', default=[])
+    parser.add_argument('--benign-command', action='append', default=[],
+                        help='JSON argv array; repeat for suite. Default: Postmark and httperf at 8/12 tasks, unchanged on smaller hosts.')
+    parser.add_argument('--tasks', help='explicit concurrency list; full effective CPU concurrency is always included')
+    parser.add_argument('--loops', type=int, default=75000, help='initial calls per task for the sizing pilot')
+    parser.add_argument('--min-case-seconds', type=float, default=6., help='target drain case duration; 0 disables sizing')
+    parser.add_argument('--max-loops', type=int, default=50_000_000)
+    parser.add_argument('--repetitions', type=int, help='set both repetition counts')
+    parser.add_argument('--benign-repetitions', type=int, default=3)
+    parser.add_argument('--drain-repetitions', type=int, default=3,
+                        help='usable measurements at EACH overloaded concurrency (default: 3)')
+    parser.add_argument('--max-search-steps', type=int, default=6,
+                        help='additional duration retries beyond the required resource ramp')
+    parser.add_argument('--sustained-ms', type=int, default=1000)
+    parser.add_argument('--enforce-seconds', type=float, default=20.,
+                        help='target duration of each enforced probe/validation attack')
+    parser.add_argument('--validation-attempts', type=int, default=3,
+                        help='enforced validations before giving up (each may lower C)')
+    parser.add_argument('--open-loop', action='store_true',
+                        help='skip the enforced probe: C from the best open-loop level (not validated)')
+    parser.add_argument('--ring-buffer-seconds', type=float, default=1.)
+    parser.add_argument('--ring-mib', type=int, choices=(16, 32, 64), default=64)
+    parser.add_argument('--results', type=Path)
+    parser.add_argument('--output', type=Path, default=Path('eprov-ring-v4.calibration'))
+    args = parser.parse_args()
+    if args.repetitions is not None:
+        args.benign_repetitions = args.drain_repetitions = args.repetitions
+    if (min(args.benign_repetitions, args.drain_repetitions, args.loops, args.max_loops) < 1
+            or args.max_loops < args.loops or args.max_search_steps < 0 or args.sustained_ms < 4
+            or args.validation_attempts < 1
+            or not math.isfinite(args.enforce_seconds) or args.enforce_seconds <= 0
+            or not math.isfinite(args.min_case_seconds) or args.min_case_seconds < 0
+            or not math.isfinite(args.ring_buffer_seconds) or args.ring_buffer_seconds <= 0):
+        parser.error('positive counts/ring seconds, max-loops >= loops, nonnegative retries/duration, and sustained-ms >= 4 required')
+    if args.tasks:
+        try:
+            if any(int(value) < 1 for value in args.tasks.split(',')):
+                raise ValueError()
+        except ValueError:
+            parser.error('tasks must be a comma-separated list of positive integers')
+    results = args.results or Path(tempfile.mkdtemp(prefix='eprov-byte-cal-'))
+    results.mkdir(parents=True, exist_ok=True)
+    if (results / 'summary.json').exists():
+        parser.error('results already contain summary.json; choose a fresh evidence directory')
+    print(f'calibration evidence: {results}', file=sys.stderr)
+    evidence = Evidence(results, args)
+    try:
+        calibrate(args, evidence)
+    except KeyboardInterrupt:
+        evidence.data['status'] = 'interrupted'
+        raise
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        evidence.data.update(status='failed', error=str(error))
+        raise
+    else:
+        evidence.data['status'] = 'passed'
+    finally:
+        evidence.save()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        # run_throttle_case stops its logger and workload units on SIGINT.
+        print('calibration interrupted', file=sys.stderr)
+        sys.exit(130)
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(f'calibration failed: {error}', file=sys.stderr)
+        sys.exit(1)

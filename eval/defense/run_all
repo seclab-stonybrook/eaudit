@@ -1,0 +1,50 @@
+#!/bin/bash
+# Run every defense experiment and collect the CSV outputs.
+# Usage: run_all [outdir]   (default: eval/defense/results/<date>)
+# A failed step does not stop the remaining steps; the exit status is non-zero
+# if any step failed.
+set -euo pipefail
+export LC_ALL=C
+
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+outdir=$(realpath -m -- "${1:-$script_dir/results/$(date +%Y%m%d-%H%M)}")
+mkdir -p "$outdir"
+
+sudo -n true 2>/dev/null || { echo "run 'sudo -v' first" >&2; exit 1; }
+# The throttling profile keeps its multi-GiB event stream under /tmp.
+free_kib=$(df --output=avail -k /tmp | tail -1)
+if (( free_kib < 8 * 1024 * 1024 )); then
+    echo "/tmp has under 8 GB free; the throttling profile needs that much" >&2
+    exit 1
+fi
+# Keep sudo credentials fresh for the whole run.
+( while sudo -n true 2>/dev/null; do sleep 60; done ) &
+keepalive=$!
+trap 'kill $keepalive 2>/dev/null' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+{
+    echo "date $(date '+%F %T')"
+    echo "host $(hostname) kernel $(uname -r) cpus $(nproc)"
+    echo "calibration ${EPROV_RING_CALIBRATION:-/etc/eprov-ring-v4.calibration}"
+    echo "ring_mib ${EPROV_RING_MIB:-256 valid/profile, 128 invalid/benign}"
+    echo "target_calls ${EPROV_TARGET_CALLS:-80000000}"
+} > "$outdir/provenance.txt"
+
+failed=()
+step() {
+    echo "$(date '+%F %T') Starting test: $*"
+    "$@" || failed+=("${1##*/}")
+}
+
+step "$script_dir/run_valid_syscalls" "$outdir"
+step "$script_dir/run_invalid_syscalls" "$outdir"
+step "$script_dir/run_benign_workloads" "$outdir"
+step "$script_dir/run_throttling_profile" "$outdir/throttling-profile.csv"
+
+if (( ${#failed[@]} )); then
+    echo "failed steps: ${failed[*]}" >&2
+    exit 1
+fi
+echo "$(date '+%F %T') all defense experiments passed; results in $outdir"

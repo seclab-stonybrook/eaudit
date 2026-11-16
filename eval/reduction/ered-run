@@ -1,0 +1,44 @@
+#!/bin/bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+repo=$(cd -- "$script_dir/../.." && pwd)
+log_dir=/var/log/eaudit
+
+cd "$repo"
+mkdir -p "$log_dir"
+chgrp adm "$log_dir"
+chmod g+wx "$log_dir"
+
+if pgrep -f '^python3 eauditd.py' >/dev/null 2>&1; then
+    echo "an eauditd.py logger is already running" >&2
+    exit 1
+fi
+for output in base.out fddlw.out fodlw.out base.log fddlw.log fodlw.log; do
+    if [[ -e "$log_dir/$output" ]]; then
+        echo "refusing to overwrite $log_dir/$output" >&2
+        exit 1
+    fi
+done
+
+timestamped_logger() {
+    local output=$1
+    shift
+    nohup bash -c '
+        set -o pipefail
+        "$@" 2>&1 | while IFS= read -r line; do
+            printf "%s %s\n" "$(date +%s.%N)" "$line"
+        done
+    ' _ "$@" > "$output" &
+    echo "$!" >> "$log_dir/ered-launchers.pid"
+}
+
+: > "$log_dir/ered-launchers.pid"
+timestamped_logger "$log_dir/base.out" \
+    ./ecapd -v3 -s -- -C "$log_dir/base.log"
+timestamped_logger "$log_dir/fddlw.out" \
+    ./ecapd -v3 -s -fd -- -C "$log_dir/fddlw.log"
+timestamped_logger "$log_dir/fodlw.out" \
+    ./ecapd -v3 -s -fo -- -C "$log_dir/fodlw.log"
+
+echo "started eAudit, Srw, and Srow loggers; output: $log_dir"

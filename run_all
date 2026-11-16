@@ -1,0 +1,56 @@
+#!/bin/bash
+# Run every maintained paper-scale experiment matrix on the provisioned VM.
+set -euo pipefail
+
+REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$REPO/scripts/artifact_common.sh"
+ORIGINAL_ARGS=("$@")
+
+output=""
+while (( $# )); do
+    case "$1" in
+        --output) (( $# >= 2 )) || { echo "--output needs a path" >&2; exit 2; }; output=$2; shift 2 ;;
+        --preflight-only) echo "run_all performs no prechecks; nothing to validate" >&2; exit 0 ;;
+        -h|--help)
+            echo "Usage: ./run_all [--output DIR]"
+            exit 0 ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+
+artifact_init full "$output" "${ORIGINAL_ARGS[@]}"
+echo "Results: $RESULT_DIR"
+
+# No prechecks: this suite is run on the provisioned VM, where every
+# prerequisite (BCC, BTF, cgroup v2, systemd, calibration) is already in place.
+# Each driver still fails loudly on its own if something is actually missing.
+
+# Make sudo usable up front so ./run_all needs no preparation.
+# start_sudo_keepalive only refreshes an existing credential, so a run with no
+# usable sudo would otherwise fail inside the first driver. Check -n first: a
+# NOPASSWD sudoers rule satisfies it while "sudo -v" would still demand a
+# password. Fall back to a prompt only when a terminal is available.
+sudo -n true 2>/dev/null || sudo -v || { echo "run_all needs sudo" >&2; exit 1; }
+start_sudo_keepalive
+trap stop_sudo_keepalive EXIT INT TERM
+run_step build make -C "$REPO" all
+
+run_step baseline-loss "$REPO/eval/data_loss/dataloss_all" "$RESULT_DIR/baseline-loss.csv"
+
+run_step reduction "$REPO/eval/reduction/reduction_all" "$RESULT_DIR/reduction.csv"
+if ! awk -F, '$2 == "fddlw" {fd=1} $2 == "fodlw" {fo=1} END {exit !(fd && fo)}' "$RESULT_DIR/reduction.csv"; then
+    echo "reduction.csv is missing fddlw or fodlw rows" >&2
+    exit 1
+fi
+
+run_step overhead "$REPO/eval/overhead/bmrunall" "$RESULT_DIR/overhead.csv" \
+    --benchmarks find,pm,httperf \
+    --modes base,fodlw
+
+# The throttling experiments need an active profile: a no-op on a provisioned
+# host; otherwise measure this host, falling back to the bundled profile.
+run_step calibration "$REPO/scripts/ensure_calibration.sh" --results "$RESULT_DIR/calibration"
+
+run_step defenses "$REPO/eval/defense/run_all" "$RESULT_DIR/defense"
+
+echo "Full suite complete: $RESULT_DIR"

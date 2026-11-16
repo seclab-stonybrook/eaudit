@@ -1,0 +1,77 @@
+#!/bin/bash
+
+if (( $# < 1 )); then
+    echo "Usage: $0 <datafilename> [per_cpu_buffer [wakeup_interval [max_padding]]]" \
+         "[--benchmarks httperf,pm,find,tar,chmod,mprotect,rename,execve]" && exit 1
+fi
+
+outfile="$1"
+shift
+per_cpu_buffer=""
+wakeup_interval=""
+max_padding=0
+benchmarks_csv="httperf,pm,find,tar,chmod,mprotect,rename,execve"
+declare -a positional=()
+
+while (( $# > 0 )); do
+    case "$1" in
+        --benchmarks)
+            if (( $# < 2 )); then
+                echo "--benchmarks requires a value" >&2
+                exit 1
+            fi
+            benchmarks_csv="$2"
+            shift 2
+            ;;
+        *)
+            positional+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if (( ${#positional[@]} > 3 )); then
+    echo "too many positional arguments" >&2
+    exit 1
+fi
+per_cpu_buffer=${positional[0]:-}
+wakeup_interval=${positional[1]:-}
+max_padding=${positional[2]:-0}
+
+IFS=',' read -r -a selected_benchmarks <<< "$benchmarks_csv"
+for benchmark in "${selected_benchmarks[@]}"; do
+    case "$benchmark" in
+        httperf|pm|find|tar|chmod|mprotect|rename|execve) ;;
+        *) echo "unknown benchmark: $benchmark" >&2; exit 1 ;;
+    esac
+done
+
+if [[ "${outfile##*.}" != "csv" ]]; then
+    echo "data file name should have a csv suffix" && exit 1
+fi
+
+script_dir=$(dirname -- "$0")
+
+selected() {
+    [[ ",$benchmarks_csv," == *",$1,"* ]]
+}
+
+run_selected() {
+    local name=$1
+    local command=$2
+    local loops=$3
+    if selected "$name"; then
+        echo "$(date '+%F %T') Starting test: data_loss/$name"
+        "$script_dir/dataloss_run" "$outfile" "$command" "$loops" "$max_padding" \
+            "$per_cpu_buffer" "$wakeup_interval" || true
+    fi
+}
+
+run_selected httperf elevee/run_httperf 8000
+#run_selected pm "elevee/run_pm pm-config.sm" 24
+run_selected find elevee/run_find "${EPROV_FIND_LOOPS:-288}"
+run_selected tar elevee/run_tar 144
+run_selected chmod run_chmod 80000000
+run_selected mprotect run_mprotect 80000000
+run_selected rename run_rename 80000000
+run_selected execve run_execve 80000000
