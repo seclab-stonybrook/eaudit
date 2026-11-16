@@ -21,7 +21,7 @@
 
 ## About the software
 
-This is the **eAudit** suite for recording provenance-related system calls on Linux using the eBPF framework. It integrates three research systems: **eAudit** for high-throughput, low-overhead "always on" audit logging (IEEE S&P 2024); **WinSeal** for tamper protection of provenance logs with prevention and detection capabilities (IEEE S&P 2026); and **Improv**, a user-level post-processor that bridges causal gaps by querying the kernel for missing provenance context (PRISM 2026).
+This is the **eAudit** suite for recording provenance-related system calls on Linux using the eBPF framework. It integrates four research systems: **eAudit** for high-throughput, low-overhead "always on" audit logging (IEEE S&P 2024); **WinSeal** for tamper protection of provenance logs with prevention and detection capabilities (IEEE S&P 2026); **Improv**, a user-level post-processor that bridges causal gaps by querying the kernel for missing provenance context (PRISM 2026); and **eLevee**, a multilayer defense against syscall flooding attacks on audit collection, which drops the records of failed system calls and adaptively throttles the processes and cgroups that flood the audit stream, so that collection does not lose data under attack while benign workloads are left alone (ACM CCS 2026).
 
 This release supports creating record files from captured audit data, which can 
 be replayed by the host program for analysis.
@@ -56,8 +56,8 @@ Being based on **eBPF**, **ecapd** and **eauditd** require root privilege to run
 
 ## Defenses against audit-log flooding
 
-Two optional defenses protect collection when a process floods the audit
-stream. They are off unless requested:
+**eLevee** adds two optional defenses that protect collection when a process
+floods the audit stream. They are off unless requested:
 
   * **`--filter-invalid`** — a system call that failed without changing
     anything adds no provenance edge, so its record is not logged.
@@ -97,6 +97,10 @@ compiled on the fly and loaded into the kernel by **eauditd.py**.
 * <a href="https://www.ndss-symposium.org/wp-content/uploads/prism2026-23.pdf">Minding the Gap: Bridging Causal Disconnects in System Provenance</a>
   Hanke Kimm, Sagar Mishra, and R. Sekar
   Stony Brook University, NY, USA. PRISM 2026.
+
+* <a href="https://dl.acm.org/doi/10.1145/3830454.3846738">Multilayer Defense for Syscall Flooding Attacks on Audit Collection Systems</a>
+  Sagar Mishra, Soundarya Venkatesh, and R. Sekar
+  Stony Brook University, NY, USA. CCS '26: Proceedings of the 2026 ACM SIGSAC Conference on Computer and Communications Security. DOI: 10.1145/3830454.3846738
 
 ## Copyright
 
